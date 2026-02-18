@@ -1,4 +1,3 @@
-
 <?php
 session_start();
 require_once 'config.php';
@@ -20,7 +19,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         
         $stmt = $conn->prepare("SELECT u.id, u.username, u.email, u.password_hash, u.first_name, u.last_name, u.department_id, u.is_active, ur.role_id 
                                 FROM users u 
-                                LEFT JOIN userroles ur ON u.id = ur.user_id 
+                                LEFT JOIN user_roles ur ON u.id = ur.user_id 
                                 WHERE u.email = ? AND u.is_active = 1");
         $stmt->bind_param("s", $email);
         $stmt->execute();

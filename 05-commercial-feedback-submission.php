@@ -43,7 +43,7 @@ $pendingResult = $conn->query("
     FROM purchase_orders po
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     LEFT JOIN po_items pi ON po.id = pi.po_id
-    WHERE po.buyer_feedback_date IS NOT NULL
+    WHERE po.buyer_feedback_date IS NOT NULL AND po.feedback_submission_date IS NULL
     GROUP BY po.id ORDER BY po.buyer_feedback_date DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
@@ -103,7 +103,7 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>POs with Buyer Feedback</h3>
+                <h3>Pending POs</h3>
                 <?php foreach ($pendingPOs as $po): ?>
                 <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='05-commercial-feedback-submission.php?po_id=<?php echo $po['id']; ?>'">
                     <div class="po-card-header">
@@ -134,6 +134,13 @@ $conn->close();
                         <div class="detail-item"><label>Bank Submission</label><span><?php echo $selectedPO['bank_submission_date'] ? date('d-m-Y', strtotime($selectedPO['bank_submission_date'])) : 'N/A'; ?></span></div>
                         <div class="detail-item"><label>Draft LC Shared</label><span><?php echo $selectedPO['draft_lc_sharing_date'] ? date('d-m-Y', strtotime($selectedPO['draft_lc_sharing_date'])) : 'N/A'; ?></span></div>
                         <div class="detail-item"><label>Buyer Feedback</label><span><?php echo $selectedPO['buyer_feedback_date'] ? date('d-m-Y', strtotime($selectedPO['buyer_feedback_date'])) : 'N/A'; ?></span></div>
+                        <div class="detail-item"><label>Payment Type</label><span style="color: #9b59b6;"><?php
+                            $pt = strtoupper($selectedPO['payment_type'] ?? 'N/A');
+                            $lt = $selectedPO['lc_type'] ?? '';
+                            echo $pt;
+                            if ($lt) echo ' (' . ucfirst($lt) . ')';
+                            if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
+                        ?></span></div>
                     </div>
 
                     <div class="feedback-form">

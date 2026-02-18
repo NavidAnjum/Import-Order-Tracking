@@ -1,6 +1,6 @@
 <?php
 /**
- * Step 15: Finance Department - BTMA Money Availability
+ * Step 15: Finance Department - Fund Availability
  */
 require_once 'auth/session.php';
 requirePageAccess(__FILE__);
@@ -12,17 +12,36 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
-    $btma_money_status = trim($_POST['btma_money_status'] ?? '');
-    $btma_finance_date = !empty($_POST['btma_finance_date']) ? $_POST['btma_finance_date'] : null;
+    $shipment_id = intval($_POST['shipment_id'] ?? 0);
+    $btma_money_status = isset($_POST['funds_available']) ? 'available' : 'pending';
+    $btma_finance_date = date('Y-m-d'); // Auto system date
     $btma_finance_remarks = trim($_POST['btma_finance_remarks'] ?? '');
-    
+    $deferred_lc_payment_date = !empty($_POST['deferred_lc_payment_date']) ? $_POST['deferred_lc_payment_date'] : null;
+
     if ($po_id > 0) {
         $newStatus = ($btma_money_status == 'available') ? 'btma_approved' : 'btma_pending_funds';
-        $stmt = $conn->prepare("UPDATE purchase_orders SET 
-            btma_money_status = ?, btma_finance_date = ?, btma_finance_remarks = ?,
-            status = ?, updated_at = NOW() WHERE id = ?");
-        $stmt->bind_param("ssssi", $btma_money_status, $btma_finance_date, $btma_finance_remarks, $newStatus, $po_id);
+
+        // Check if deferred_lc_payment_date column exists
+        $hasDeferred = false;
+        $colCheck = $conn->query("SHOW COLUMNS FROM purchase_orders LIKE 'deferred_lc_payment_date'");
+        if ($colCheck && $colCheck->num_rows > 0) $hasDeferred = true;
+
+        if ($hasDeferred) {
+            $stmt = $conn->prepare("UPDATE purchase_orders SET
+                btma_money_status = ?, btma_finance_date = ?, btma_finance_remarks = ?,
+                deferred_lc_payment_date = ?, status = ?, updated_at = NOW() WHERE id = ?");
+            $stmt->bind_param("sssssi", $btma_money_status, $btma_finance_date, $btma_finance_remarks, $deferred_lc_payment_date, $newStatus, $po_id);
+        } else {
+            $stmt = $conn->prepare("UPDATE purchase_orders SET
+                btma_money_status = ?, btma_finance_date = ?, btma_finance_remarks = ?,
+                status = ?, updated_at = NOW() WHERE id = ?");
+            $stmt->bind_param("ssssi", $btma_money_status, $btma_finance_date, $btma_finance_remarks, $newStatus, $po_id);
+        }
         if ($stmt->execute()) {
+            // Advance shipment current_step
+            if ($shipment_id > 0) {
+                $conn->query("UPDATE shipments SET current_step = 'btma_done' WHERE id = $shipment_id");
+            }
             $message = 'Finance details saved! Ready for Truck Loading.';
             $messageType = 'success';
         }
@@ -31,23 +50,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
 }
 
 $selectedPoId = intval($_GET['po_id'] ?? 0);
+$selectedShipmentId = intval($_GET['shipment_id'] ?? ($_POST['shipment_id'] ?? 0));
 $selectedPO = null;
 if ($selectedPoId > 0) {
     $poResult = $conn->query("SELECT po.*, r.req_no, r.department FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId");
     if ($poResult) $selectedPO = $poResult->fetch_assoc();
 }
 
-// Get all POs that have been through bond department
-$pendingPOs = [];
+// Fetch the selected shipment
+$selectedShipment = null;
+if ($selectedShipmentId > 0) {
+    $shipRes = $conn->query("SELECT * FROM shipments WHERE id = $selectedShipmentId AND po_id = $selectedPoId");
+    if ($shipRes) $selectedShipment = $shipRes->fetch_assoc();
+}
+
+// Get all shipments that have been through bond department (current_step = 'bond_cleared')
+$pendingShipments = [];
 $pendingResult = $conn->query("
-    SELECT po.*, r.req_no, r.department
-    FROM purchase_orders po
+    SELECT s.*, po.po_no, po.supplier_name, po.bl_number, po.lc_number,
+           po.import_type, po.bond_type_selection, po.bond_clearance_date, po.bond_clearance_remarks,
+           po.btma_money_status, po.btma_finance_date, po.btma_finance_remarks,
+           po.payment_type, po.lc_type, po.lc_deferred_days, po.deferred_lc_payment_date,
+           r.req_no, r.department
+    FROM shipments s
+    JOIN purchase_orders po ON s.po_id = po.id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
-    WHERE po.bond_clearance_date IS NOT NULL
-       OR po.bond_type_selection IS NOT NULL
-    ORDER BY po.bond_clearance_date DESC
+    WHERE s.current_step = 'bond_cleared'
+    ORDER BY s.updated_at DESC
 ");
-if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
+if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingShipments[] = $row; } }
 $conn->close();
 ?>
 <?php include 'includes/head.php'; ?>
@@ -78,92 +109,95 @@ $conn->close();
     .btn { padding: 12px 25px; border: none; border-radius: 5px; cursor: pointer; font-weight: 600; }
     .btn-success { background: #27ae60; color: white; }
     .btn-primary { background: #3498db; color: white; text-decoration: none; }
-    .money-status-cards { display: flex; gap: 15px; margin: 15px 0; }
-    .money-status-card { flex: 1; padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; }
-    .money-status-card:hover { border-color: #f39c12; }
-    .money-status-card.selected { border-color: #27ae60; background: #d4edda; }
-    .money-status-card input { display: none; }
 </style>
 
 <main class="main-content">
     <div class="content-box">
-        <h1>💰 Finance - Money Availability</h1>
-        <p style="color: #7f8c8d;">Step 15: Confirm money availability before truck loading</p>
+        <h1>💰 Finance Department</h1>
+        <p style="color: #7f8c8d;">Step 15: Record fund availability before truck loading</p>
         
         <?php if ($message): ?><div class="alert <?php echo $messageType; ?>"><?php echo $message; ?></div><?php endif; ?>
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>POs After Bond</h3>
-                <?php foreach ($pendingPOs as $po): ?>
-                <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='15-finance-btma.php?po_id=<?php echo $po['id']; ?>'">
-                    <h4><?php echo htmlspecialchars($po['po_no']); ?> 
-                        <?php if ($po['btma_money_status'] == 'available'): ?>
+                <h3>Pending Shipments</h3>
+                <?php foreach ($pendingShipments as $ship): ?>
+                <div class="po-card <?php echo ($selectedShipmentId == $ship['id']) ? 'active' : ''; ?>" onclick="location.href='15-finance-btma.php?po_id=<?php echo $ship['po_id']; ?>&shipment_id=<?php echo $ship['id']; ?>'">
+                    <h4><?php echo htmlspecialchars($ship['po_no']); ?> - Shipment <?php echo intval($ship['shipment_number']); ?>
+                        <?php if ($ship['btma_money_status'] == 'available'): ?>
                             <span class="badge-available">✓ Available</span>
-                        <?php elseif ($po['btma_money_status'] == 'pending'): ?>
+                        <?php elseif ($ship['btma_money_status'] == 'pending'): ?>
                             <span class="badge-pending">Pending</span>
                         <?php else: ?>
                             <span class="badge-pending">Pending</span>
                         <?php endif; ?>
                     </h4>
-                    <p><strong>BL:</strong> <?php echo htmlspecialchars($po['bl_number'] ?? 'N/A'); ?></p>
-                    <p><strong>Bond Clearance:</strong> <?php echo $po['bond_clearance_date'] ? date('d-m-Y', strtotime($po['bond_clearance_date'])) : 'N/A'; ?></p>
+                    <p><strong>BL:</strong> <?php echo htmlspecialchars($ship['bl_number'] ?? 'N/A'); ?></p>
+                    <p><strong>Bond Clearance:</strong> <?php echo $ship['bond_clearance_date'] ? date('d-m-Y', strtotime($ship['bond_clearance_date'])) : 'N/A'; ?></p>
                 </div>
                 <?php endforeach; ?>
-                <?php if (empty($pendingPOs)): ?><p style="color: #7f8c8d;">No POs ready for finance.</p><?php endif; ?>
+                <?php if (empty($pendingShipments)): ?><p style="color: #7f8c8d;">No shipments ready for finance.</p><?php endif; ?>
             </div>
 
             <div>
-                <?php if ($selectedPO): ?>
+                <?php if ($selectedPO && $selectedShipment): ?>
                 <div class="po-details">
-                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
-                    
+                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?>
+                        <span style="background: #3498db; color: white; padding: 3px 12px; border-radius: 10px; font-size: 13px; margin-left: 10px;">Shipment <?php echo intval($selectedShipment['shipment_number']); ?></span>
+                    </h3>
+
                     <div class="detail-row">
                         <div class="detail-item"><label>BL Number</label><span><?php echo htmlspecialchars($selectedPO['bl_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>LC Number</label><span><?php echo htmlspecialchars($selectedPO['lc_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>Import Type</label><span><?php echo strtoupper($selectedPO['import_type'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>Bond Type</label><span style="color: #f39c12;"><?php echo strtoupper(str_replace('_', ' ', $selectedPO['bond_type_selection'] ?? 'N/A')); ?></span></div>
                     </div>
+                    <div class="detail-row">
+                        <div class="detail-item"><label>Payment Type</label><span style="color: #9b59b6;"><?php echo strtoupper($selectedPO['payment_type'] ?? 'N/A'); ?></span></div>
+                        <div class="detail-item"><label>LC Type</label><span style="color: #9b59b6;"><?php
+                            $lt = $selectedPO['lc_type'] ?? '';
+                            echo $lt ? ucfirst($lt) : 'N/A';
+                            if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
+                        ?></span></div>
+                        <div class="detail-item"><label>Supplier</label><span><?php echo htmlspecialchars($selectedPO['supplier_name'] ?? 'N/A'); ?></span></div>
+                    </div>
 
                     <form method="POST">
                         <input type="hidden" name="po_id" value="<?php echo $selectedPoId; ?>">
+                        <input type="hidden" name="shipment_id" value="<?php echo $selectedShipmentId; ?>">
                         
                         <div class="form-box">
-                            <h4>💵 Money Availability</h4>
-                            
-                            <div class="money-status-cards">
-                                <label class="money-status-card <?php echo ($selectedPO['btma_money_status'] ?? '') == 'available' ? 'selected' : ''; ?>">
-                                    <input type="radio" name="btma_money_status" value="available" <?php echo ($selectedPO['btma_money_status'] ?? '') == 'available' ? 'checked' : ''; ?> required>
-                                    <h4 style="color: #27ae60;">✅ Available</h4>
-                                    <p style="font-size: 12px; color: #7f8c8d;">Funds ready for processing</p>
-                                </label>
-                                
-                               
-                                
-                                <label class="money-status-card <?php echo ($selectedPO['btma_money_status'] ?? '') == 'pending' ? 'selected' : ''; ?>">
-                                    <input type="radio" name="btma_money_status" value="pending" <?php echo ($selectedPO['btma_money_status'] ?? '') == 'pending' ? 'checked' : ''; ?>>
-                                    <h4 style="color: #dc3545;">❌ Pending</h4>
-                                    <p style="font-size: 12px; color: #7f8c8d;">Pending</p>
+                            <h4>💵 Finance Clearing Details</h4>
+                            <div class="form-group" style="margin-bottom:15px;">
+                                <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:15px;">
+                                    <input type="checkbox" name="funds_available" value="1"
+                                           <?php echo (($selectedPO['btma_money_status'] ?? '') === 'available') ? 'checked' : ''; ?>
+                                           style="width:20px; height:20px; cursor:pointer;">
+                                    Is funds available?
                                 </label>
                             </div>
-                            
-                            <div class="form-grid">
-                                <div class="form-group">
-                                    <label>Finance Confirmation Date</label>
-                                    <input type="date" name="btma_finance_date" value="<?php echo $selectedPO['btma_finance_date'] ?? ''; ?>">
-                                </div>
+                            <?php if (!empty($selectedPO['btma_finance_date'])): ?>
+                            <div class="form-group" style="margin-bottom:15px;">
+                                <label>Finance Date</label>
+                                <input type="text" value="<?php echo date('d-m-Y', strtotime($selectedPO['btma_finance_date'])); ?>" disabled style="background:#e9ecef; width:200px;">
                             </div>
-                            
+                            <?php endif; ?>
+                            <?php if (($selectedPO['lc_type'] ?? '') === 'deferred'): ?>
+                            <div class="form-group" style="margin-bottom:15px;">
+                                <label>Payment Date (Deferred LC)</label>
+                                <input type="date" name="deferred_lc_payment_date" value="<?php echo $selectedPO['deferred_lc_payment_date'] ?? ''; ?>" style="width:250px;">
+                            </div>
+                            <?php endif; ?>
                             <div class="form-group">
-                                <label>Finance Remarks</label>
-                                <textarea name="btma_finance_remarks" rows="3" placeholder="Any notes..."><?php echo htmlspecialchars($selectedPO['btma_finance_remarks'] ?? ''); ?></textarea>
+                                <label>Remarks / Notes</label>
+                                <textarea name="btma_finance_remarks" rows="3" placeholder="Any remarks or notes..."><?php echo htmlspecialchars($selectedPO['btma_finance_remarks'] ?? ''); ?></textarea>
                             </div>
                         </div>
                         
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
                             <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
                             <?php if ($selectedPO['btma_money_status'] == 'available'): ?>
-                            <a href="13-logistics-truck-loading.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary">Next: Truck Loading →</a>
+                            <a href="13-logistics-truck-loading.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Truck Loading →</a>
                             <?php endif; ?>
                         </div>
                         
@@ -175,18 +209,10 @@ $conn->close();
                     </form>
                 </div>
                 <?php else: ?>
-                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a PO</h3></div>
+                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a Shipment</h3></div>
                 <?php endif; ?>
             </div>
         </div>
     </div>
 </main>
-<script>
-document.querySelectorAll('.money-status-card').forEach(card => {
-    card.addEventListener('click', function() {
-        document.querySelectorAll('.money-status-card').forEach(c => c.classList.remove('selected'));
-        this.classList.add('selected');
-    });
-});
-</script>
 <?php include 'includes/footer.php'; ?>

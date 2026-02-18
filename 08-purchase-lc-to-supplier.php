@@ -58,6 +58,7 @@ $pendingResult = $conn->query("
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     LEFT JOIN po_items pi ON po.id = pi.po_id
     WHERE po.lc_number IS NOT NULL AND po.lc_number != ''
+      AND po.lc_sharing_to_supplier_date IS NULL
     GROUP BY po.id ORDER BY po.transmitted_lc_date DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
@@ -104,7 +105,7 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>POs with LC</h3>
+                <h3>Pending POs</h3>
                 <?php foreach ($pendingPOs as $po): ?>
                 <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='08-purchase-lc-to-supplier.php?po_id=<?php echo $po['id']; ?>'">
                     <h4><?php echo htmlspecialchars($po['po_no']); ?> 
@@ -144,6 +145,13 @@ $conn->close();
                         <div class="detail-item"><label>PI Number</label><span><?php echo htmlspecialchars($selectedPO['pi_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>Bank Submission</label><span><?php echo $selectedPO['bank_submission_date'] ? date('d-m-Y', strtotime($selectedPO['bank_submission_date'])) : 'N/A'; ?></span></div>
                         <div class="detail-item"><label>Clearing Date</label><span><?php echo $selectedPO['clearing_date'] ? date('d-m-Y', strtotime($selectedPO['clearing_date'])) : 'N/A'; ?></span></div>
+                        <div class="detail-item"><label>Payment Type</label><span style="color: #9b59b6;"><?php
+                            $pt = strtoupper($selectedPO['payment_type'] ?? 'N/A');
+                            $lt = $selectedPO['lc_type'] ?? '';
+                            echo $pt;
+                            if ($lt) echo ' (' . ucfirst($lt) . ')';
+                            if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
+                        ?></span></div>
                     </div>
 
                     <div class="form-box">

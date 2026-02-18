@@ -45,9 +45,6 @@ function findMatchingRM($item, $rawMats) {
     return null;
 }
 
-// Ensure matched_rm_id column exists on po_items
-$conn->query("ALTER TABLE po_items ADD COLUMN IF NOT EXISTS matched_rm_id INT NULL");
-
 // Auto-propagate: fill matched_rm_id for items that share item_code with already-matched items
 $conn->query("UPDATE po_items p1
     JOIN (SELECT item_code, matched_rm_id FROM po_items WHERE matched_rm_id IS NOT NULL AND matched_rm_id > 0 AND item_code IS NOT NULL AND item_code != '' GROUP BY item_code) p2
@@ -115,7 +112,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
     $bond_approval_date = !empty($_POST['bond_approval_date']) ? $_POST['bond_approval_date'] : date('Y-m-d');
     $import_type = trim($_POST['import_type'] ?? '');
     $im7_option = trim($_POST['im7_option'] ?? '');
-    
+
     // Clear im7_option if not IM7
     if ($import_type != 'im7') $im7_option = '';
 
@@ -130,7 +127,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
 
     if ($po_id > 0) {
         // Update with import_type and IM7 option
-        $stmt = $conn->prepare("UPDATE purchase_orders SET 
+        $stmt = $conn->prepare("UPDATE purchase_orders SET
             import_type = ?, im7_option = ?, bond_status = ?, bond_remarks = ?, bond_approval_date = ?,
             status = CASE WHEN ? = 'approved' THEN 'bond_approved' ELSE 'bond_rejected' END,
             updated_at = NOW() WHERE id = ?");
@@ -600,21 +597,21 @@ $conn->close();
                                             <strong>IM4</strong>
                                             <small style="display: block; color: #7f8c8d;">Duty Paid (Full)</small>
                                         </label>
-                                        
+
                                         <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'im7' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
                                             <input type="radio" name="import_type" value="im7" <?php echo ($selectedPO['import_type'] ?? '') == 'im7' ? 'checked' : ''; ?> onchange="selectImportType('im7')" style="display: none;">
                                             <div style="font-size: 24px;">🟣</div>
                                             <strong>IM7</strong>
                                             <small style="display: block; color: #7f8c8d;">Bonded (Duty Free)</small>
                                         </label>
-                                        
+
                                         <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'btma' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
                                             <input type="radio" name="import_type" value="btma" <?php echo ($selectedPO['import_type'] ?? '') == 'btma' ? 'checked' : ''; ?> onchange="selectImportType('btma')" style="display: none;">
                                             <div style="font-size: 24px;">🟠</div>
                                             <strong>BTMA</strong>
                                             <small style="display: block; color: #7f8c8d;">Reduced Duty</small>
                                         </label>
-                                        
+
                                         <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'local' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
                                             <input type="radio" name="import_type" value="local" <?php echo ($selectedPO['import_type'] ?? '') == 'local' ? 'checked' : ''; ?> onchange="selectImportType('local')" style="display: none;">
                                             <div style="font-size: 24px;">🟢</div>
@@ -662,7 +659,6 @@ $conn->close();
                                 <!-- Approval Details -->
                                 <div style="background: #f8f9fa; border-radius: 8px; padding: 15px; margin-bottom: 15px;">
                                     <h4 style="margin: 0 0 15px 0; color: #2c3e50;">3️⃣ Approval Details</h4>
-                                    
                                     <div class="form-group">
                                         <label>Bond Approval Date</label>
                                         <input type="date" name="bond_approval_date" value="<?php echo date('Y-m-d'); ?>">
@@ -844,14 +840,18 @@ function showTab(tabName) {
 }
 
 function selectImportType(type) {
-    // Update card styles
-    document.querySelectorAll('.import-type-card').forEach(c => {
-        c.style.borderColor = '#ddd';
-        c.style.background = 'white';
+    document.querySelectorAll('.import-type-card').forEach(card => {
+        card.style.borderColor = '#ddd';
+        card.style.background = 'white';
     });
-    event.target.closest('.import-type-card').style.borderColor = '#27ae60';
-    event.target.closest('.import-type-card').style.background = '#d4edda';
-    
+
+    const selected = document.querySelector('input[name="import_type"]:checked');
+    if (selected) {
+        const card = selected.closest('.import-type-card');
+        card.style.borderColor = '#27ae60';
+        card.style.background = '#d4edda';
+    }
+
     // Show/hide IM7 options
     const im7Box = document.getElementById('im7OptionsBox');
     if (type === 'im7') {

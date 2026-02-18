@@ -39,9 +39,6 @@ if ($colCheck && $colCheck->num_rows > 0) {
     $hasPoItemsReqId = true;
 }
 
-// Ensure po_comment column exists
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS po_comment TEXT NULL");
-
 // Optional PO header fields (may not exist yet)
 $hasPoUnitId = columnExists($conn, 'purchase_orders', 'unit_id');
 $hasPoLienBankId = columnExists($conn, 'purchase_orders', 'lien_bank_id');
@@ -68,6 +65,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_po'])) {
 
     $selected_items = $_POST['items'] ?? [];
     
+    // Block editing if PO has progressed beyond step 2
+    if ($po_id > 0) {
+        $lockCheck = $conn->query("SELECT status FROM purchase_orders WHERE id = $po_id");
+        if ($lockCheck && $lockRow = $lockCheck->fetch_assoc()) {
+            if ($lockRow['status'] !== 'in_progress') {
+                $message = 'This PO has already been processed and cannot be edited.';
+                $messageType = 'error';
+                goto skip_save;
+            }
+        }
+    }
+
     if (empty($po_no)) {
         $message = 'PO Number is required.';
         $messageType = 'error';
@@ -284,6 +293,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_po'])) {
         }
     }
 }
+skip_save:
 
 // Check for session messages
 if (isset($_SESSION['message'])) {
@@ -320,10 +330,12 @@ $selectedPoId = intval($_GET['po_id'] ?? 0);
 // Load selected PO and get its requisitions
 $selectedPO = null;
 $poItems = [];
+$isLocked = false;
 if ($selectedPoId > 0) {
     $poResult = $conn->query("SELECT * FROM purchase_orders WHERE id = $selectedPoId");
     if ($poResult && $poResult->num_rows > 0) {
         $selectedPO = $poResult->fetch_assoc();
+        $isLocked = ($selectedPO['status'] !== 'in_progress');
         // Add primary requisition from PO
         if (!empty($selectedPO['requisition_id']) && !in_array($selectedPO['requisition_id'], $selectedReqIds)) {
             $selectedReqIds[] = intval($selectedPO['requisition_id']);
@@ -568,6 +580,12 @@ $conn->close();
     
     .total-row { background: #2c3e50 !important; color: white; font-weight: bold; }
     .total-row td { border-color: #2c3e50; }
+
+    .locked-banner { background: #f8d7da; border: 2px solid #dc3545; border-radius: 8px; padding: 15px; margin-bottom: 20px; text-align: center; }
+    .locked-banner h4 { margin: 0 0 5px 0; color: #721c24; }
+    .locked-banner p { margin: 0; color: #721c24; font-size: 13px; }
+    .po-item-locked { opacity: 0.7; }
+    .po-item-locked .po-item-status { background: #e2e3e5 !important; color: #383d41 !important; }
     
     .summary-info {
         background: #fff3cd;
@@ -660,13 +678,16 @@ $conn->close();
                        onkeyup="filterPOList()"
                        style="width: 100%; padding: 10px 12px; border: 2px solid #ddd; border-radius: 5px; font-size: 14px; margin-bottom: 10px; box-sizing: border-box;">
                 <div id="poListContainer" style="max-height: 350px; overflow-y: auto; border: 1px solid #eee; border-radius: 5px; padding: 5px;">
-                <?php foreach ($existingPOs as $po): ?>
-                <div class="po-item <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>"
+                <?php foreach ($existingPOs as $po):
+                    $poLocked = ($po['status'] !== 'in_progress');
+                ?>
+                <div class="po-item <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?> <?php echo $poLocked ? 'po-item-locked' : ''; ?>"
                      onclick="selectPO(<?php echo $po['id']; ?>)"
                      data-search="<?php echo htmlspecialchars(strtolower($po['po_no'] . ' ' . ($po['pi_number'] ?? '') . ' ' . ($po['supplier_name'] ?? '') . ' ' . ($po['status'] ?? ''))); ?>">
                     <div class="po-item-info">
                         <strong>PO: <?php echo htmlspecialchars($po['po_no']); ?></strong>
                         <?php if ($po['pi_number']): ?> | PI: <?php echo htmlspecialchars($po['pi_number']); ?><?php endif; ?>
+                        <?php if ($poLocked): ?> <span style="color: #dc3545; font-size: 14px;">🔒</span><?php endif; ?>
                         <small>
                             <?php echo $po['item_count']; ?> items |
                             ৳<?php echo number_format($po['total_amount'] ?? 0, 2); ?>
@@ -686,9 +707,16 @@ $conn->close();
         </div>
 
         <?php if (!empty($allReqItems)): ?>
+        <?php if ($isLocked): ?>
+        <div class="locked-banner">
+            <h4>🔒 This PO is Locked</h4>
+            <p>This PO has already been processed (Status: <?php echo ucfirst(str_replace('_', ' ', $selectedPO['status'])); ?>). It cannot be edited.</p>
+        </div>
+        <?php endif; ?>
         <!-- PO Form -->
         <form method="POST" action="" id="poForm">
             <input type="hidden" name="po_id" id="po_id" value="<?php echo $selectedPoId; ?>">
+            <?php if ($isLocked): ?><fieldset disabled><?php endif; ?>
             
             <!-- Summary Info -->
             <div class="summary-info">
@@ -798,9 +826,10 @@ $conn->close();
                     
                     <?php if ($hasPoLcAmount): ?>
                     <div class="form-group">
-                        <label>PO/LC Amount</label>
-                        <input type="number" name="po_lc_amount" step="0.01" min="0"
-                               value="<?php echo htmlspecialchars($selectedPO['po_lc_amount'] ?? ''); ?>">
+                        <label>PO/LC Amount <small style="color:#7f8c8d;">(auto from total)</small></label>
+                        <input type="number" name="po_lc_amount" id="po_lc_amount" step="0.01" min="0"
+                               value="<?php echo htmlspecialchars($selectedPO['po_lc_amount'] ?? ''); ?>"
+                               style="background:#e8f4fd;">
                     </div>
                     <?php endif; ?>
                     
@@ -842,7 +871,10 @@ $conn->close();
                 </div>
             </div>
 
+            <?php if ($isLocked): ?></fieldset><?php endif; ?>
+
             <!-- Action Buttons -->
+            <?php if (!$isLocked): ?>
             <div style="display: flex; gap: 15px; margin-top: 20px;">
                 <button type="submit" name="save_po" class="btn btn-success" id="submit_btn">
                     💾 <?php echo $selectedPoId > 0 ? 'Update PO' : 'Create PO'; ?>
@@ -853,6 +885,7 @@ $conn->close();
                 </a>
                 <?php endif; ?>
             </div>
+            <?php endif; ?>
         </form>
         <?php elseif (!empty($selectedReqIds)): ?>
         <div class="alert error">No items found for selected requisition(s). Please add items first.</div>
@@ -1054,6 +1087,11 @@ function calcTotal() {
         }
     });
     document.getElementById('grandTotal').textContent = '৳' + total.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    // Auto-fill PO/LC Amount from grand total
+    const lcAmountField = document.getElementById('po_lc_amount');
+    if (lcAmountField) {
+        lcAmountField.value = total > 0 ? total.toFixed(2) : '';
+    }
 }
 
 function updateSelectedCount() {

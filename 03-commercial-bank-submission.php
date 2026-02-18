@@ -22,6 +22,7 @@ function columnExists($conn, $table, $column) {
 $hasPaymentType = columnExists($conn, 'purchase_orders', 'payment_type');
 $hasLcType = columnExists($conn, 'purchase_orders', 'lc_type');
 $hasDeferredDays = columnExists($conn, 'purchase_orders', 'lc_deferred_days');
+$hasPoLcAmount = columnExists($conn, 'purchase_orders', 'po_lc_amount');
 
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_commercial'])) {
@@ -73,6 +74,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_commercial'])) {
         if ($stmt && $stmt->execute()) {
             $message = 'Commercial details saved successfully!';
             $messageType = 'success';
+
+            // For local import type, auto-create shipment record for per-shipment workflow
+            $poCheck = $conn->query("SELECT import_type, current_shipment_id FROM purchase_orders WHERE id = $po_id");
+            $poData = $poCheck ? $poCheck->fetch_assoc() : null;
+            if ($poData && $poData['import_type'] === 'local' && empty($poData['current_shipment_id'])) {
+                $stmtShip = $conn->prepare("INSERT INTO shipments (po_id, shipment_number, shipment_mode, current_step, created_at, updated_at) VALUES (?, 1, 'from_local_warehouse', 'local_bank_submitted', NOW(), NOW())");
+                $stmtShip->bind_param("i", $po_id);
+                if ($stmtShip->execute()) {
+                    $newShipmentId = $conn->insert_id;
+                    // Create shipment_items for all PO items (full ordered qty)
+                    $itemsRes = $conn->query("SELECT id, ordered_qty FROM po_items WHERE po_id = $po_id");
+                    if ($itemsRes) {
+                        $stmtItem = $conn->prepare("INSERT INTO shipment_items (po_id, shipment_id, po_item_id, shipped_qty) VALUES (?, ?, ?, ?)");
+                        while ($it = $itemsRes->fetch_assoc()) {
+                            $stmtItem->bind_param("iiid", $po_id, $newShipmentId, $it['id'], $it['ordered_qty']);
+                            $stmtItem->execute();
+                        }
+                        $stmtItem->close();
+                    }
+                    // Update PO tracking fields
+                    $conn->query("UPDATE purchase_orders SET current_shipment_id = $newShipmentId, shipment_count = 1, shipment_mode = 'from_local_warehouse' WHERE id = $po_id");
+                }
+                $stmtShip->close();
+            }
         } else {
             $message = 'Error: ' . ($stmt ? $stmt->error : $conn->error);
             $messageType = 'error';
@@ -113,7 +138,7 @@ $pendingResult = $conn->query("
     FROM purchase_orders po
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     LEFT JOIN po_items pi ON po.id = pi.po_id
-    WHERE po.bond_status = 'approved'
+    WHERE po.bond_status = 'approved' AND (po.commercial_status IS NULL OR po.commercial_status != 'submitted')
     GROUP BY po.id
     ORDER BY po.bond_approval_date DESC
 ");
@@ -202,7 +227,7 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3 style="margin-top: 0;">Bond Approved POs</h3>
+                <h3 style="margin-top: 0;">Pending POs</h3>
                 <?php if (!empty($pendingPOs)): ?>
                     <?php foreach ($pendingPOs as $po): ?>
                     <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" 
@@ -253,6 +278,12 @@ $conn->close();
                             <label>Supplier</label>
                             <span><?php echo htmlspecialchars($selectedPO['supplier_name'] ?? 'N/A'); ?></span>
                         </div>
+                        <?php if ($hasPoLcAmount && !empty($selectedPO['po_lc_amount'])): ?>
+                        <div class="detail-item">
+                            <label>PO/LC Amount</label>
+                            <span style="color:#27ae60; font-size:16px;">৳<?php echo number_format($selectedPO['po_lc_amount'], 2); ?></span>
+                        </div>
+                        <?php endif; ?>
                     </div>
                     
                     <div class="detail-row">
@@ -408,10 +439,16 @@ $conn->close();
                                 <button type="submit" name="save_commercial" class="btn btn-success">
                                     💾 Save Commercial Details
                                 </button>
-                                <?php if ($selectedPO['bank_submission_date']): ?>
-                                <a href="04-purchase-buyer-feedback.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary" style="text-decoration: none;">
-                                    Next: Purchase Feedback →
-                                </a>
+                                <?php if ($selectedPO['bank_submission_date']):
+                                    if (($selectedPO['import_type'] ?? '') == 'local'): ?>
+                                    <a href="14-bond-department.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo intval($selectedPO['current_shipment_id'] ?? 0); ?>" class="btn btn-primary" style="text-decoration: none;">
+                                        Next: Bond Department →
+                                    </a>
+                                    <?php else: ?>
+                                    <a href="04-purchase-buyer-feedback.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary" style="text-decoration: none;">
+                                        Next: Purchase Feedback →
+                                    </a>
+                                    <?php endif; ?>
                                 <?php endif; ?>
                             </div>
                         </form>

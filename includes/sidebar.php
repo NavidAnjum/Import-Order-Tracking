@@ -4,44 +4,113 @@ function sidebarActive($page) {
     global $currentPage;
     return ($currentPage === $page) ? ' class="active"' : '';
 }
+
+// Workflow items grouped by section
+$mainItems = [
+    '01-requisition.php' => '1. Requisition',
+    '02-purchase-pi-po.php' => '2. Purchase (PI/PO)',
+    '2.5-bond-processing.php' => '2.5 Bond Processing',
+    '03-commercial-bank-submission.php' => '3. Commercial (Bank)',
+    '04-purchase-buyer-feedback.php' => '4. Purchase (Feedback)',
+    '05-commercial-feedback-submission.php' => '5. Commercial (Feedback)',
+    '06-finance-clearing.php' => '6. Finance',
+    '07-commercial-transmitted-lc.php' => '7. Commercial (LC)',
+    '08-purchase-lc-to-supplier.php' => '8. Purchase (LC to Supplier)',
+    '09-shipment.php' => '9. Shipment',
+    '09-5-finance-amount.php' => '9.5 Finance Amount',
+];
+$seaItems = [
+    '10-commercial-docs.php' => '10a. Original Docs (Sea)',
+];
+$nonSeaItems = [
+    '10-commercial-endorsed-docs.php' => '10b. Endorsed Docs (Non-Sea)',
+];
+$logisticsItems = [
+    '11-logistics-cnf.php' => '11. Logistics (CNF)',
+    '12-logistics-coordination.php' => '12. Logistics (Coord)',
+];
+$commonItems = [
+    '14-bond-department.php' => 'Bond Dept',
+    '15-finance-btma.php' => 'Finance',
+    '13-logistics-truck-loading.php' => 'Truck Loading',
+    '16-store-receiving.php' => 'Store Receiving',
+];
+$localPurchaseItems = [
+    'local-purchase-chalan.php' => 'VAT Chalan Entry',
+    'local-purchase-bond.php' => 'VAT Chalan (Bond)',
+];
+$bottomItems = [
+    'dashboard.php' => '&larr; Back to Dashboard',
+    'bond_master.php' => '&larr; Back to BOND',
+    'master_data/index.php' => 'Master Data',
+];
 ?>
 <div class="sidebar">
     <h2>Workflow Trace</h2>
     <ul>
-        <li><a href="01-requisition.php"<?php echo sidebarActive('01-requisition.php'); ?>>1. Requisition</a></li>
-        <li><a href="02-purchase-pi-po.php"<?php echo sidebarActive('02-purchase-pi-po.php'); ?>>2. Purchase (PI/PO)</a></li>
-        <li><a href="2.5-bond-processing.php"<?php echo sidebarActive('2.5-bond-processing.php'); ?>>2.5 Bond Processing</a></li>
-        <li><a href="03-commercial-bank-submission.php"<?php echo sidebarActive('03-commercial-bank-submission.php'); ?>>3. Commercial (Bank)</a></li>
-        <li><a href="04-purchase-buyer-feedback.php"<?php echo sidebarActive('04-purchase-buyer-feedback.php'); ?>>4. Purchase (Feedback)</a></li>
-        <li><a href="05-commercial-feedback-submission.php"<?php echo sidebarActive('05-commercial-feedback-submission.php'); ?>>5. Commercial (Feedback)</a></li>
-        <li><a href="06-finance-clearing.php"<?php echo sidebarActive('06-finance-clearing.php'); ?>>6. Finance</a></li>
-        <li><a href="07-commercial-transmitted-lc.php"<?php echo sidebarActive('07-commercial-transmitted-lc.php'); ?>>7. Commercial (LC)</a></li>
-        <li><a href="08-purchase-lc-to-supplier.php"<?php echo sidebarActive('08-purchase-lc-to-supplier.php'); ?>>8. Purchase (LC to Supplier)</a></li>
-        <li><a href="09-shipment.php"<?php echo sidebarActive('09-shipment.php'); ?>>9. Shipment</a></li>
-        <li><a href="09-5-finance-amount.php"<?php echo sidebarActive('09-5-finance-amount.php'); ?>>9.5 Finance Amount</a></li>
+        <?php foreach ($mainItems as $pg => $label):
+            if (hasPageAccess($pg)): ?>
+            <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive($pg); ?>><?php echo $label; ?></a></li>
+        <?php endif; endforeach; ?>
 
+        <?php
+        $hasSeaAccess = false;
+        foreach ($seaItems as $pg => $label) { if (hasPageAccess($pg)) { $hasSeaAccess = true; break; } }
+        if ($hasSeaAccess): ?>
         <li style="padding: 5px 10px; color: #8e9eab; font-size: 11px; font-weight: 600; margin-top: 10px;">BY SEA ROUTE:</li>
-        <li><a href="10-commercial-docs.php"<?php echo sidebarActive('10-commercial-docs.php'); ?>>10a. Original Docs (Sea)</a></li>
-        <li><a href="11-logistics-cnf.php"<?php echo sidebarActive('11-logistics-cnf.php'); ?>>11. Logistics (CNF)</a></li>
-        <li><a href="12-logistics-coordination.php"<?php echo sidebarActive('12-logistics-coordination.php'); ?>>12. Logistics (Coord)</a></li>
+        <?php foreach ($seaItems as $pg => $label):
+            if (hasPageAccess($pg)): ?>
+            <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive($pg); ?>><?php echo $label; ?></a></li>
+        <?php endif; endforeach; endif; ?>
 
+        <?php
+        $hasNonSeaAccess = false;
+        foreach ($nonSeaItems as $pg => $label) { if (hasPageAccess($pg)) { $hasNonSeaAccess = true; break; } }
+        if ($hasNonSeaAccess): ?>
         <li style="padding: 5px 10px; color: #8e9eab; font-size: 11px; font-weight: 600; margin-top: 10px;">NON-SEA ROUTE:</li>
-        <li><a href="10-commercial-endorsed-docs.php"<?php echo sidebarActive('10-commercial-endorsed-docs.php'); ?>>10b. Endorsed Docs (Road/Air)</a></li>
+        <?php foreach ($nonSeaItems as $pg => $label):
+            if (hasPageAccess($pg)): ?>
+            <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive($pg); ?>><?php echo $label; ?></a></li>
+        <?php endif; endforeach; endif; ?>
 
+        <?php
+        $hasLogisticsAccess = false;
+        foreach ($logisticsItems as $pg => $label) { if (hasPageAccess($pg)) { $hasLogisticsAccess = true; break; } }
+        if ($hasLogisticsAccess): ?>
+        <li style="padding: 5px 10px; color: #8e9eab; font-size: 11px; font-weight: 600; margin-top: 10px;">LOGISTICS:</li>
+        <?php foreach ($logisticsItems as $pg => $label):
+            if (hasPageAccess($pg)): ?>
+            <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive($pg); ?>><?php echo $label; ?></a></li>
+        <?php endif; endforeach; endif; ?>
+
+        <?php
+        $hasCommonAccess = false;
+        foreach ($commonItems as $pg => $label) { if (hasPageAccess($pg)) { $hasCommonAccess = true; break; } }
+        if ($hasCommonAccess): ?>
         <li style="padding: 5px 10px; color: #8e9eab; font-size: 11px; font-weight: 600; margin-top: 10px;">COMMON:</li>
-        <li><a href="14-bond-department.php"<?php echo sidebarActive('14-bond-department.php'); ?>>14. Bond Dept</a></li>
-        <li><a href="15-finance-btma.php"<?php echo sidebarActive('15-finance-btma.php'); ?>>15. Finance</a></li>
-        <li><a href="13-logistics-truck-loading.php"<?php echo sidebarActive('13-logistics-truck-loading.php'); ?>>16. Truck Loading</a></li>
-        <li><a href="16-store-receiving.php"<?php echo sidebarActive('16-store-receiving.php'); ?>>17. Store Receiving</a></li>
+        <?php foreach ($commonItems as $pg => $label):
+            if (hasPageAccess($pg)): ?>
+            <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive($pg); ?>><?php echo $label; ?></a></li>
+        <?php endif; endforeach; endif; ?>
+
+        <?php
+        $hasLocalPurchaseAccess = false;
+        foreach ($localPurchaseItems as $pg => $label) { if (hasPageAccess($pg)) { $hasLocalPurchaseAccess = true; break; } }
+        if ($hasLocalPurchaseAccess): ?>
+        <li style="padding: 5px 10px; color: #8e9eab; font-size: 11px; font-weight: 600; margin-top: 10px;">LOCAL PURCHASE:</li>
+        <?php foreach ($localPurchaseItems as $pg => $label):
+            if (hasPageAccess($pg)): ?>
+            <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive($pg); ?>><?php echo $label; ?></a></li>
+        <?php endif; endforeach; endif; ?>
 
         <hr style="border-color:#34495e; margin:20px 0;">
 
-        <li><a href="dashboard.php"<?php echo sidebarActive('dashboard.php'); ?>>← Back to Dashboard</a></li>
-        <li><a href="bond_master.php"<?php echo sidebarActive('bond_master.php'); ?>>← Back to BOND</a></li>
-        <li><a href="master_data/index.php">Master Data</a></li>
-        <?php
-        if (session_status() == PHP_SESSION_NONE) { session_start(); }
-        if (!empty($_SESSION['user_id']) && intval($_SESSION['user_id']) === 1): ?>
+        <?php foreach ($bottomItems as $pg => $label):
+            if (hasPageAccess($pg)): ?>
+            <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive(basename($pg)); ?>><?php echo $label; ?></a></li>
+        <?php endif; endforeach; ?>
+
+        <?php if (!empty($_SESSION['user_id']) && intval($_SESSION['user_id']) === 1): ?>
         <li><a href="admin-user-access.php"<?php echo sidebarActive('admin-user-access.php'); ?>>User Access</a></li>
         <?php endif; ?>
 

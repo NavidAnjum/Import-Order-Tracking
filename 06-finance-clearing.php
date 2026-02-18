@@ -19,22 +19,18 @@ function columnExists($conn, $table, $column) {
 
 $hasFinanceComment = columnExists($conn, 'purchase_orders', 'finance_comment');
 
-// Ensure payment_date column exists
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS payment_date DATE NULL");
-
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
-    $clearing_date = !empty($_POST['clearing_date']) ? $_POST['clearing_date'] : null;
-    $money_available = trim($_POST['money_available'] ?? '');
+    $clearing_date = date('Y-m-d'); // Auto system date
+    $money_available = isset($_POST['funds_available']) ? 'available' : null;
     $finance_comment = trim($_POST['finance_comment'] ?? '');
-    $payment_date = !empty($_POST['payment_date']) ? $_POST['payment_date'] : null;
 
     if ($po_id > 0) {
         $newStatus = ($money_available === 'available') ? 'finance_cleared' : 'finance_pending';
-        $stmt = $conn->prepare("UPDATE purchase_orders SET clearing_date = ?, money_available = ?, finance_comment = ?, payment_date = ?, status = ?, updated_at = NOW() WHERE id = ?");
+        $stmt = $conn->prepare("UPDATE purchase_orders SET clearing_date = ?, money_available = ?, finance_comment = ?, status = ?, updated_at = NOW() WHERE id = ?");
         if ($stmt) {
-            $stmt->bind_param("sssssi", $clearing_date, $money_available, $finance_comment, $payment_date, $newStatus, $po_id);
+            $stmt->bind_param("ssssi", $clearing_date, $money_available, $finance_comment, $newStatus, $po_id);
         }
         if ($stmt && $stmt->execute()) {
             $message = 'Finance clearing saved!';
@@ -61,7 +57,8 @@ $pendingResult = $conn->query("
     FROM purchase_orders po
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     LEFT JOIN po_items pi ON po.id = pi.po_id
-    WHERE po.feedback_submission_date IS NOT NULL OR po.status = 'finance_pending'
+    WHERE (po.feedback_submission_date IS NOT NULL OR po.status = 'finance_pending')
+      AND (po.money_available IS NULL OR po.money_available != 'available')
     GROUP BY po.id ORDER BY po.feedback_submission_date DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
@@ -107,7 +104,7 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>POs with Feedback Submitted</h3>
+                <h3>Pending POs</h3>
                 <?php foreach ($pendingPOs as $po): ?>
                 <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='06-finance-clearing.php?po_id=<?php echo $po['id']; ?>'">
                     <h4><?php echo htmlspecialchars($po['po_no']); ?> 
@@ -148,48 +145,30 @@ $conn->close();
                         <h4>💵 Finance Clearing Details</h4>
                         <form method="POST">
                             <input type="hidden" name="po_id" value="<?php echo $selectedPoId; ?>">
-                            <div class="form-grid">
-                                <div class="form-group">
-                                    <label>Clearing Date *</label>
-                                    <input type="date" name="clearing_date" value="<?php echo $selectedPO['clearing_date'] ?? ''; ?>" required>
-                                    <small style="color: #155724;">Date of clearing from bank</small>
-                                </div>
-                                <div class="form-group">
-                                    <label>Fund Status *</label>
-                                    <select name="money_available" id="money_available" required onchange="toggleFinanceComment()">
-                                        <option value="">-- Select Status --</option>
-                                        <option value="available" <?php echo ($selectedPO['money_available'] ?? '') == 'available' ? 'selected' : ''; ?>>✅ Fund Available (Ready)</option>
-                                        <option value="pending" <?php echo ($selectedPO['money_available'] ?? '') == 'pending' ? 'selected' : ''; ?>>⏳ Pending</option>
-                                    </select>
-                                    <small style="color: #155724;">Only two options are allowed.</small>
-                                </div>
+                            <div class="form-group" style="margin-bottom:15px;">
+                                <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:15px;">
+                                    <input type="checkbox" name="funds_available" value="1"
+                                           <?php echo (($selectedPO['money_available'] ?? '') === 'available') ? 'checked' : ''; ?>
+                                           style="width:20px; height:20px; cursor:pointer;">
+                                    Is funds available to collect document from bank?
+                                </label>
                             </div>
+                            <?php if (!empty($selectedPO['clearing_date'])): ?>
+                            <div class="form-group" style="margin-bottom:15px;">
+                                <label>Clearing Date</label>
+                                <input type="text" value="<?php echo date('d-m-Y', strtotime($selectedPO['clearing_date'])); ?>" disabled style="background:#e9ecef; width:200px;">
+                            </div>
+                            <?php endif; ?>
                             <div class="form-group">
-                                <label>Payment Date (<?php
-                                    $pt = $selectedPO['payment_type'] ?? '';
-                                    $lt = $selectedPO['lc_type'] ?? '';
-                                    if ($pt == 'tt') echo 'TT';
-                                    elseif ($lt == 'sight') echo 'Sight LC';
-                                    elseif ($lt == 'deferred') echo 'Deferred LC';
-                                    elseif ($lt == 'upas') echo 'UPAS';
-                                    else echo 'Sight/Deferred/UPAS/TT';
-                                ?>)</label>
-                                <input type="date" name="payment_date" value="<?php echo $selectedPO['payment_date'] ?? ''; ?>">
-                                <small style="color: #155724;">Actual date of payment settlement</small>
-                            </div>
-                            <div class="form-group" id="finance_comment_group" style="display:none;">
-                                <label>Remarks / Notes (required if Pending)</label>
-                                <textarea name="finance_comment" rows="3" placeholder="Any remarks, reasons for pending, or notes..."><?php echo htmlspecialchars($selectedPO['finance_comment'] ?? ''); ?></textarea>
+                                <label>Remarks / Notes</label>
+                                <textarea name="finance_comment" rows="3" placeholder="Any remarks or notes..."><?php echo htmlspecialchars($selectedPO['finance_comment'] ?? ''); ?></textarea>
                             </div>
                             <div style="display: flex; gap: 15px;">
                                 <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
-                                <?php if (($selectedPO['money_available'] ?? '') === 'available'): ?>
-                                <a href="07-commercial-transmitted-lc.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary">Next: Transmitted LC →</a>
+                                <?php if (!empty($selectedPO['clearing_date'])): ?>
+                                <a href="07-commercial-transmitted-lc.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary" style="text-decoration:none;">Next: Transmitted LC →</a>
                                 <?php endif; ?>
                             </div>
-                            <p style="margin-top:10px; color:#7f8c8d; font-size:12px;">
-                                Reminder emails and 24-hour follow-ups should be handled by a scheduled job (not implemented here).
-                            </p>
                         </form>
                     </div>
                 </div>
@@ -202,17 +181,3 @@ $conn->close();
 </main>
 <?php include 'includes/footer.php'; ?>
 
-<script>
-function toggleFinanceComment() {
-    const sel = document.getElementById('money_available');
-    const grp = document.getElementById('finance_comment_group');
-    if (!sel || !grp) return;
-    const isPending = sel.value === 'pending';
-    grp.style.display = isPending ? 'block' : 'none';
-    if (!isPending) {
-        const ta = grp.querySelector('textarea');
-        if (ta) ta.value = '';
-    }
-}
-document.addEventListener('DOMContentLoaded', toggleFinanceComment);
-</script>

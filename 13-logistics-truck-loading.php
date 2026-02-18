@@ -10,18 +10,11 @@ $conn = getDBConnection();
 $message = '';
 $messageType = '';
 
-// Ensure new columns exist
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS truck_loading_comment TEXT NULL");
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS transport_agency VARCHAR(255) NULL");
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS assessment_date DATE NULL");
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS delivery_date DATE NULL");
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS no_of_trucks INT NULL");
-
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $shipment_id = intval($_POST['shipment_id'] ?? 0);
     $truck_load_date = !empty($_POST['truck_load_date']) ? $_POST['truck_load_date'] : null;
-    $truck_number = trim($_POST['truck_number'] ?? '');
     $transport_agency = trim($_POST['transport_agency'] ?? '');
     $assessment_date = !empty($_POST['assessment_date']) ? $_POST['assessment_date'] : null;
     $truck_loading_comment = trim($_POST['truck_loading_comment'] ?? '');
@@ -30,11 +23,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
 
     if ($po_id > 0) {
         $stmt = $conn->prepare("UPDATE purchase_orders SET
-            truck_load_date = ?, truck_number = ?, transport_agency = ?, assessment_date = ?,
+            truck_load_date = ?, transport_agency = ?, assessment_date = ?,
             delivery_date = ?, no_of_trucks = ?, truck_loading_comment = ?,
             status = 'truck_loaded', updated_at = NOW() WHERE id = ?");
-        $stmt->bind_param("sssssisi", $truck_load_date, $truck_number, $transport_agency, $assessment_date, $delivery_date, $no_of_trucks, $truck_loading_comment, $po_id);
+        $stmt->bind_param("ssssisi", $truck_load_date, $transport_agency, $assessment_date, $delivery_date, $no_of_trucks, $truck_loading_comment, $po_id);
         if ($stmt->execute()) {
+            if ($shipment_id > 0) {
+                $conn->query("UPDATE shipments SET current_step = 'truck_loaded' WHERE id = $shipment_id");
+            }
             $message = 'Truck loading saved! Ready for Store Receiving.';
             $messageType = 'success';
         }
@@ -43,35 +39,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
 }
 
 $selectedPoId = intval($_GET['po_id'] ?? 0);
+$selectedShipmentId = intval($_GET['shipment_id'] ?? ($_POST['shipment_id'] ?? 0));
 $selectedPO = null;
 if ($selectedPoId > 0) {
     $poResult = $conn->query("SELECT po.*, r.req_no, r.department FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId");
     if ($poResult) $selectedPO = $poResult->fetch_assoc();
 }
 
-// Get POs ready for truck loading:
-// 1. Within 4 days (no charges) from Step 12
-// 2. Cleared through Bond (bond_proapto)
-// 3. Cleared through Finance (btma_money_status = available)
-// 4. Already truck loaded
-$pendingPOs = [];
+// Fetch selected shipment
+$selectedShipment = null;
+if ($selectedShipmentId > 0) {
+    $shipRes = $conn->query("SELECT * FROM shipments WHERE id = $selectedShipmentId AND po_id = $selectedPoId");
+    if ($shipRes) $selectedShipment = $shipRes->fetch_assoc();
+}
+
+// Get shipments ready for truck loading: current_step = 'btma_done'
+$pendingShipments = [];
 $pendingResult = $conn->query("
-    SELECT po.*, r.req_no, r.department,
+    SELECT s.*, po.po_no, po.supplier_name, po.container_type, po.bl_number,
+           po.container_landing_date, po.cnf_agent_name, po.truck_load_date,
+           po.transport_agency, po.assessment_date, po.delivery_date, po.no_of_trucks,
+           po.truck_loading_comment, po.bond_type_selection, po.btma_money_status,
+           po.endorsed_copy_sharing_date, po.payment_type, po.lc_type, po.lc_deferred_days,
+           po.truck_receipt_number, po.airway_bill_number, po.lc_number,
+           r.req_no, r.department,
            DATEDIFF(CURDATE(), po.container_landing_date) as days_elapsed
-    FROM purchase_orders po
+    FROM shipments s
+    JOIN purchase_orders po ON s.po_id = po.id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
-    WHERE (
-          (po.container_landing_date IS NOT NULL AND (
-              DATEDIFF(CURDATE(), po.container_landing_date) <= 4
-              OR po.bond_type_selection = 'bond_proapto'
-              OR po.btma_money_status = 'available'
-              OR po.truck_load_date IS NOT NULL
-          ))
-          OR (po.endorsed_copy_sharing_date IS NOT NULL AND po.shipment_mode IN ('by_road', 'by_air', 'from_epz', 'from_local_warehouse'))
-      )
-    ORDER BY COALESCE(po.container_landing_date, po.endorsed_copy_sharing_date) DESC
+    WHERE s.current_step = 'btma_done'
+    ORDER BY s.updated_at DESC
 ");
-if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
+if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingShipments[] = $row; } }
 $conn->close();
 ?>
 <?php include 'includes/head.php'; ?>
@@ -114,15 +113,15 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>POs Ready for Loading</h3>
-                <?php foreach ($pendingPOs as $po):
-                    $isNonSea = in_array($po['shipment_mode'] ?? '', ['by_road', 'by_air', 'from_epz', 'from_local_warehouse']);
-                    $isCleared = !empty($po['bond_type_selection']) &&
-                                 (($po['btma_money_status'] == 'available') || ($po['bond_type_selection'] == 'bond_proapto'));
+                <h3>Pending Shipments</h3>
+                <?php foreach ($pendingShipments as $ship):
+                    $isNonSea = in_array($ship['shipment_mode'] ?? '', ['by_road', 'by_air', 'from_epz', 'from_local_warehouse']);
+                    $isCleared = !empty($ship['bond_type_selection']) &&
+                                 (($ship['btma_money_status'] == 'available') || ($ship['bond_type_selection'] == 'bond_proapto'));
                 ?>
-                <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='13-logistics-truck-loading.php?po_id=<?php echo $po['id']; ?>'">
-                    <h4><?php echo htmlspecialchars($po['po_no']); ?>
-                        <?php if ($po['truck_load_date']): ?>
+                <div class="po-card <?php echo ($selectedShipmentId == $ship['id']) ? 'active' : ''; ?>" onclick="location.href='13-logistics-truck-loading.php?po_id=<?php echo $ship['po_id']; ?>&shipment_id=<?php echo $ship['id']; ?>'">
+                    <h4><?php echo htmlspecialchars($ship['po_no']); ?> - Shipment <?php echo $ship['shipment_number']; ?>
+                        <?php if ($ship['truck_load_date']): ?>
                             <span class="badge-done">✓ Loaded</span>
                         <?php elseif ($isCleared): ?>
                             <span style="background: #9b59b6; color: white; padding: 3px 10px; border-radius: 10px; font-size: 11px;">Bond Cleared</span>
@@ -133,32 +132,34 @@ $conn->close();
                         <?php endif; ?>
                     </h4>
                     <?php if ($isNonSea): ?>
-                    <p><strong>Mode:</strong> <?php echo strtoupper(str_replace('_', ' ', $po['shipment_mode'])); ?></p>
-                    <p><strong>Endorsed Shared:</strong> <?php echo $po['endorsed_copy_sharing_date'] ? date('d-m-Y', strtotime($po['endorsed_copy_sharing_date'])) : 'N/A'; ?></p>
+                    <p><strong>Mode:</strong> <?php echo strtoupper(str_replace('_', ' ', $ship['shipment_mode'])); ?></p>
+                    <p><strong>Endorsed Shared:</strong> <?php echo $ship['endorsed_copy_sharing_date'] ? date('d-m-Y', strtotime($ship['endorsed_copy_sharing_date'])) : 'N/A'; ?></p>
                     <?php else: ?>
-                    <p><strong>Container:</strong> <?php echo strtoupper($po['container_type'] ?? 'N/A'); ?></p>
-                    <p><strong>Landed:</strong> <?php echo $po['container_landing_date'] ? date('d-m-Y', strtotime($po['container_landing_date'])) : 'N/A'; ?></p>
-                    <p><strong>Days:</strong> <?php echo $po['days_elapsed'] ?? 0; ?> days</p>
+                    <p><strong>Container:</strong> <?php echo strtoupper($ship['container_type'] ?? 'N/A'); ?></p>
+                    <p><strong>Landed:</strong> <?php echo $ship['container_landing_date'] ? date('d-m-Y', strtotime($ship['container_landing_date'])) : 'N/A'; ?></p>
+                    <p><strong>Days:</strong> <?php echo $ship['days_elapsed'] ?? 0; ?> days</p>
                     <?php endif; ?>
                 </div>
                 <?php endforeach; ?>
-                <?php if (empty($pendingPOs)): ?><p style="color: #7f8c8d;">No POs ready.</p><?php endif; ?>
+                <?php if (empty($pendingShipments)): ?><p style="color: #7f8c8d;">No shipments ready.</p><?php endif; ?>
             </div>
 
             <div>
-                <?php if ($selectedPO):
-                    $isNonSea = in_array($selectedPO['shipment_mode'] ?? '', ['by_road', 'by_air', 'from_epz', 'from_local_warehouse']);
+                <?php if ($selectedPO && $selectedShipment):
+                    $isNonSea = in_array($selectedShipment['shipment_mode'] ?? '', ['by_road', 'by_air', 'from_epz', 'from_local_warehouse']);
                     $landingDate = $selectedPO['container_landing_date'];
                     $daysElapsed = $landingDate ? floor((time() - strtotime($landingDate)) / 86400) : 0;
                     $isCleared = !empty($selectedPO['bond_type_selection']) &&
                                  (($selectedPO['btma_money_status'] == 'available') || ($selectedPO['bond_type_selection'] == 'bond_proapto'));
                 ?>
                 <div class="po-details">
-                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
+                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?>
+                        <span style="background: #3498db; color: white; padding: 3px 12px; border-radius: 10px; font-size: 13px; margin-left: 10px;">Shipment <?php echo $selectedShipment['shipment_number']; ?></span>
+                    </h3>
 
                     <?php if ($isNonSea): ?>
                     <div style="background: #e8f4fd; border: 2px solid #17a2b8; border-radius: 8px; padding: 15px; margin-bottom: 15px;">
-                        <h4 style="color: #0c5460; margin: 0;">📄 Non-Sea Shipment - <?php echo strtoupper(str_replace('_', ' ', $selectedPO['shipment_mode'])); ?></h4>
+                        <h4 style="color: #0c5460; margin: 0;">📄 Non-Sea Shipment - <?php echo strtoupper(str_replace('_', ' ', $selectedShipment['shipment_mode'])); ?></h4>
                         <p style="margin: 10px 0 0 0;">Endorsed copy docs shared. Ready for truck loading.</p>
                     </div>
                     <?php elseif ($isCleared): ?>
@@ -180,7 +181,7 @@ $conn->close();
 
                     <div class="detail-row">
                         <?php if ($isNonSea): ?>
-                        <div class="detail-item"><label>Shipment Mode</label><span style="color: #17a2b8;"><?php echo strtoupper(str_replace('_', ' ', $selectedPO['shipment_mode'])); ?></span></div>
+                        <div class="detail-item"><label>Shipment Mode</label><span style="color: #17a2b8;"><?php echo strtoupper(str_replace('_', ' ', $selectedShipment['shipment_mode'])); ?></span></div>
                         <div class="detail-item"><label>Document Number</label><span><?php echo htmlspecialchars($selectedPO['truck_receipt_number'] ?? $selectedPO['airway_bill_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>Endorsed Docs Shared</label><span><?php echo $selectedPO['endorsed_copy_sharing_date'] ? date('d-m-Y', strtotime($selectedPO['endorsed_copy_sharing_date'])) : 'N/A'; ?></span></div>
                         <div class="detail-item"><label>LC Number</label><span><?php echo htmlspecialchars($selectedPO['lc_number'] ?? 'N/A'); ?></span></div>
@@ -190,11 +191,19 @@ $conn->close();
                         <div class="detail-item"><label>BL Number</label><span><?php echo htmlspecialchars($selectedPO['bl_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>CNF Agent</label><span><?php echo htmlspecialchars($selectedPO['cnf_agent_name'] ?? 'N/A'); ?></span></div>
                         <?php endif; ?>
+                        <div class="detail-item"><label>Payment Type</label><span style="color: #9b59b6;"><?php
+                            $pt = strtoupper($selectedPO['payment_type'] ?? 'N/A');
+                            $lt = $selectedPO['lc_type'] ?? '';
+                            echo $pt;
+                            if ($lt) echo ' (' . ucfirst($lt) . ')';
+                            if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
+                        ?></span></div>
                     </div>
 
                     <form method="POST">
                         <input type="hidden" name="po_id" value="<?php echo $selectedPoId; ?>">
-                        
+                        <input type="hidden" name="shipment_id" value="<?php echo $selectedShipmentId; ?>">
+
                         <div class="form-box">
                             <h4>🚛 Truck Loading Details</h4>
                             <div class="form-grid">
@@ -202,12 +211,6 @@ $conn->close();
                                     <label>Truck Load Date *</label>
                                     <input type="date" name="truck_load_date" value="<?php echo $selectedPO['truck_load_date'] ?? ''; ?>" required>
                                 </div>
-                                <div class="form-group">
-                                    <label>Truck Number</label>
-                                    <input type="text" name="truck_number" value="<?php echo htmlspecialchars($selectedPO['truck_number'] ?? ''); ?>" placeholder="Enter truck/vehicle number">
-                                </div>
-                            </div>
-                            <div class="form-grid" style="margin-top: 15px;">
                                 <div class="form-group">
                                     <label>Transport Agency</label>
                                     <input type="text" name="transport_agency" value="<?php echo htmlspecialchars($selectedPO['transport_agency'] ?? ''); ?>" placeholder="Transport agency name">
@@ -233,17 +236,17 @@ $conn->close();
                                 <textarea name="truck_loading_comment" rows="3" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:5px; font-family:inherit; font-size:14px;" placeholder="Add any notes or comments..."><?php echo htmlspecialchars($selectedPO['truck_loading_comment'] ?? ''); ?></textarea>
                             </div>
                         </div>
-                        
+
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
                             <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
                             <?php if ($selectedPO['truck_load_date']): ?>
-                            <a href="16-store-receiving.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary">Next: Store Receiving →</a>
+                            <a href="16-store-receiving.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Store Receiving →</a>
                             <?php endif; ?>
                         </div>
                     </form>
                 </div>
                 <?php else: ?>
-                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a PO</h3></div>
+                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a shipment</h3></div>
                 <?php endif; ?>
             </div>
         </div>

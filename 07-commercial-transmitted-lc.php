@@ -70,6 +70,7 @@ $pendingResult = $conn->query("
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     LEFT JOIN po_items pi ON po.id = pi.po_id
     WHERE po.clearing_date IS NOT NULL AND po.money_available = 'available'
+      AND (po.lc_number IS NULL OR po.lc_number = '')
     GROUP BY po.id ORDER BY po.clearing_date DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
@@ -98,7 +99,7 @@ $conn->close();
     .form-box { background: #f3e8fd; border: 2px solid #9b59b6; border-radius: 8px; padding: 20px; margin-top: 20px; }
     .form-group { margin-bottom: 15px; }
     .form-group label { display: block; margin-bottom: 5px; font-weight: 600; }
-    .form-group input { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 5px; }
+    .form-group input, .form-group textarea { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 5px; }
     .btn { padding: 12px 25px; border: none; border-radius: 5px; cursor: pointer; font-weight: 600; }
     .btn-success { background: #27ae60; color: white; }
     .btn-primary { background: #3498db; color: white; text-decoration: none; }
@@ -114,7 +115,7 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>Finance Cleared POs</h3>
+                <h3>Pending POs</h3>
                 <?php foreach ($pendingPOs as $po): ?>
                 <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='07-commercial-transmitted-lc.php?po_id=<?php echo $po['id']; ?>'">
                     <h4><?php echo htmlspecialchars($po['po_no']); ?> 
@@ -138,6 +139,13 @@ $conn->close();
                         <div class="detail-item"><label>Department</label><span><?php echo htmlspecialchars($selectedPO['department']); ?></span></div>
                         <div class="detail-item"><label>Supplier</label><span><?php echo htmlspecialchars($selectedPO['supplier_name'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>Import Type</label><span><?php echo strtoupper($selectedPO['import_type'] ?? 'N/A'); ?></span></div>
+                        <div class="detail-item"><label>Payment Type</label><span style="color: #9b59b6;"><?php
+                            $pt = strtoupper($selectedPO['payment_type'] ?? 'N/A');
+                            $lt = $selectedPO['lc_type'] ?? '';
+                            echo $pt;
+                            if ($lt) echo ' (' . ucfirst($lt) . ')';
+                            if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
+                        ?></span></div>
                     </div>
                     <div class="detail-row">
                         <div class="detail-item"><label>Clearing Date</label><span><?php echo $selectedPO['clearing_date'] ? date('d-m-Y', strtotime($selectedPO['clearing_date'])) : 'N/A'; ?></span></div>

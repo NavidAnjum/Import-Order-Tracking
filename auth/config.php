@@ -1,5 +1,9 @@
 <?php
 // Database configuration
+// define('DB_HOST', 'localhost');
+// define('DB_USER', 'talhagr1_sim');
+// define('DB_PASS', 'DDiiUU@@10ng');
+// define('DB_NAME', 'talhagr1_bond');
 define('DB_HOST', 'localhost');
 define('DB_USER', 'root');
 define('DB_PASS', '');
@@ -69,13 +73,16 @@ $roleAccess = [
         'dashboard.php',
         'master_data/index.php',
         'admin-user-access.php',
-        'upload.php'
+        'upload.php',
+        'local-purchase-chalan.php',
+        'local-purchase-bond.php'
     ],
     2 => [ // Purchase Department
         '01-requisition.php',
         '02-purchase-pi-po.php',
         '04-purchase-buyer-feedback.php',
         '08-purchase-lc-to-supplier.php',
+        'local-purchase-chalan.php',
         'dashboard.php',
         'master_data/index.php'
     ],
@@ -117,7 +124,8 @@ $roleAccess = [
     ],
     7 => [ // Bond Department
         '14-bond-department.php',
-        'bond_master.php',
+        '2.5-bond-processing.php',
+        'local-purchase-bond.php',
         'bond_master.php',
         'upload.php',
         'dashboard.php',

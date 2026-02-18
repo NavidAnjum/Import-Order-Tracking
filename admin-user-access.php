@@ -14,13 +14,6 @@ $conn = getDBConnection();
 $message = '';
 $messageType = '';
 
-$conn->query("CREATE TABLE IF NOT EXISTS user_page_access (
-    user_id INT NOT NULL,
-    page VARCHAR(150) NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (user_id, page)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
 // Create user
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_user'])) {
     $username = trim($_POST['username'] ?? '');

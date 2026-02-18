@@ -14,11 +14,12 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $shipment_id = intval($_POST['shipment_id'] ?? 0);
     $store_name = trim($_POST['store_name'] ?? '');
     $product_receiving_date = !empty($_POST['product_receiving_date']) ? $_POST['product_receiving_date'] : null;
     $store_remarks = trim($_POST['store_remarks'] ?? '');
     $received_items = $_POST['received_qty'] ?? [];
-    
+
     if ($po_id > 0) {
         // Calculate total ordered, shipped and received
         $totalOrdered = 0;
@@ -60,13 +61,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
             $status = 'completed';
         }
         
-        $stmt = $conn->prepare("UPDATE purchase_orders SET 
+        $stmt = $conn->prepare("UPDATE purchase_orders SET
             store_name = ?, product_receiving_date = ?, store_remarks = ?,
             receiving_status = ?, status = ?, updated_at = NOW() WHERE id = ?");
         $stmt->bind_param("sssssi", $store_name, $product_receiving_date, $store_remarks, $receiving_status, $status, $po_id);
         $stmt->execute();
         $stmt->close();
-        
+
+        // Advance shipment workflow step
+        if ($shipment_id > 0) {
+            $conn->query("UPDATE shipments SET current_step = 'received' WHERE id = $shipment_id");
+        }
+
         if ($receiving_status == 'completed') {
             $message = '✅ All items received! Order is now COMPLETE.';
         } else {
@@ -77,7 +83,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
 }
 
 $selectedPoId = intval($_GET['po_id'] ?? 0);
+$selectedShipmentId = intval($_GET['shipment_id'] ?? ($_POST['shipment_id'] ?? 0));
 $selectedPO = null;
+$selectedShipment = null;
 $poItems = [];
 $receivedItems = [];
 $totalShipped = 0;
@@ -88,7 +96,13 @@ if ($selectedPoId > 0) {
     $poResult = $conn->query("SELECT po.*, r.req_no, r.department FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId");
     if ($poResult) $selectedPO = $poResult->fetch_assoc();
 
-    $itemsResult = $conn->query("SELECT pi.*, si.shipped_qty FROM po_items pi LEFT JOIN shipment_items si ON pi.id = si.po_item_id WHERE pi.po_id = $selectedPoId");
+    // Fetch selected shipment
+    if ($selectedShipmentId > 0) {
+        $shipRes = $conn->query("SELECT * FROM shipments WHERE id = $selectedShipmentId AND po_id = $selectedPoId");
+        if ($shipRes) $selectedShipment = $shipRes->fetch_assoc();
+    }
+
+    $itemsResult = $conn->query("SELECT pi.*, si.shipped_qty FROM po_items pi LEFT JOIN shipment_items si ON pi.id = si.po_item_id AND si.shipment_id = $selectedShipmentId WHERE pi.po_id = $selectedPoId");
     if ($itemsResult) {
         while ($item = $itemsResult->fetch_assoc()) {
             $poItems[] = $item;
@@ -106,22 +120,23 @@ if ($selectedPoId > 0) {
     }
 }
 
-// Get POs ready for store receiving with calculated status
-$pendingPOs = [];
+// Get shipments ready for store receiving
+$pendingShipments = [];
 $pendingResult = $conn->query("
-    SELECT po.*, r.req_no, r.department,
+    SELECT s.*, po.po_no, po.supplier_name, po.bl_number, po.lc_number,
+           po.container_type, po.truck_load_date, po.store_name,
+           po.payment_type, po.lc_type, po.lc_deferred_days,
+           r.req_no, r.department,
            COALESCE((SELECT SUM(ordered_qty) FROM po_items WHERE po_id = po.id), 0) as total_ordered,
-           COALESCE((SELECT SUM(shipped_qty) FROM shipment_items WHERE po_id = po.id), 0) as total_shipped,
-           COALESCE((SELECT SUM(received_qty) FROM received_items WHERE po_id = po.id), 0) as total_received
-    FROM purchase_orders po
+           COALESCE((SELECT SUM(si2.shipped_qty) FROM shipment_items si2 WHERE si2.shipment_id = s.id), 0) as total_shipped,
+           COALESCE((SELECT SUM(ri.received_qty) FROM received_items ri WHERE ri.po_id = po.id), 0) as total_received
+    FROM shipments s
+    JOIN purchase_orders po ON s.po_id = po.id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
-    WHERE po.truck_load_date IS NOT NULL
-       OR po.btma_money_status = 'available'
-       OR po.bond_type_selection = 'bond_proapto'
-       OR po.status IN ('completed', 'partial_received')
-    ORDER BY po.truck_load_date DESC
+    WHERE s.current_step = 'truck_loaded'
+    ORDER BY s.updated_at DESC
 ");
-if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
+if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingShipments[] = $row; } }
 $conn->close();
 ?>
 <?php include 'includes/head.php'; ?>
@@ -182,45 +197,45 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>POs Ready for Receiving</h3>
-                <?php foreach ($pendingPOs as $po):
-                    $poTotalOrdered = floatval($po['total_ordered']);
-                    $poTotalShipped = floatval($po['total_shipped']);
-                    $poTotalReceived = floatval($po['total_received']);
-                    if ($poTotalReceived == 0) {
-                        $poStatus = 'pending';
-                    } elseif ($poTotalReceived < $poTotalOrdered) {
-                        $poStatus = 'partial';
+                <h3>Pending Shipments</h3>
+                <?php foreach ($pendingShipments as $ship):
+                    $shipTotalOrdered = floatval($ship['total_ordered']);
+                    $shipTotalShipped = floatval($ship['total_shipped']);
+                    $shipTotalReceived = floatval($ship['total_received']);
+                    if ($shipTotalReceived == 0) {
+                        $shipStatus = 'pending';
+                    } elseif ($shipTotalReceived < $shipTotalOrdered) {
+                        $shipStatus = 'partial';
                     } else {
-                        $poStatus = 'completed';
+                        $shipStatus = 'completed';
                     }
                 ?>
-                <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='16-store-receiving.php?po_id=<?php echo $po['id']; ?>'">
-                    <h4><?php echo htmlspecialchars($po['po_no']); ?> 
-                        <?php if ($poStatus == 'completed'): ?>
+                <div class="po-card <?php echo ($selectedShipmentId == $ship['id']) ? 'active' : ''; ?>" onclick="location.href='16-store-receiving.php?po_id=<?php echo $ship['po_id']; ?>&shipment_id=<?php echo $ship['id']; ?>'">
+                    <h4><?php echo htmlspecialchars($ship['po_no']); ?> - Shipment <?php echo intval($ship['shipment_number']); ?>
+                        <?php if ($shipStatus == 'completed'): ?>
                             <span class="badge-completed">✓ Completed</span>
-                        <?php elseif ($poStatus == 'partial'): ?>
+                        <?php elseif ($shipStatus == 'partial'): ?>
                             <span class="badge-partial">⚠️ Partial</span>
                         <?php else: ?>
                             <span class="badge-pending">Pending</span>
                         <?php endif; ?>
                     </h4>
                     <p>
-                        <?php if ($po['store_name'] == 'bond'): ?>
+                        <?php if ($ship['store_name'] == 'bond'): ?>
                             <span class="badge-bond">Bond Store</span>
-                        <?php elseif ($po['store_name'] == 'non_bond'): ?>
+                        <?php elseif ($ship['store_name'] == 'non_bond'): ?>
                             <span class="badge-nonbond">Non-Bond Store</span>
                         <?php endif; ?>
                     </p>
-                    <p><strong>BL:</strong> <?php echo htmlspecialchars($po['bl_number'] ?? 'N/A'); ?></p>
-                    <p><strong>Received:</strong> <?php echo number_format($poTotalReceived, 0); ?> / <?php echo number_format($poTotalOrdered, 0); ?> ordered</p>
+                    <p><strong>BL:</strong> <?php echo htmlspecialchars($ship['bl_number'] ?? 'N/A'); ?></p>
+                    <p><strong>Shipped:</strong> <?php echo number_format($shipTotalShipped, 0); ?> / <?php echo number_format($shipTotalOrdered, 0); ?> ordered</p>
                 </div>
                 <?php endforeach; ?>
-                <?php if (empty($pendingPOs)): ?><p style="color: #7f8c8d;">No POs ready.</p><?php endif; ?>
+                <?php if (empty($pendingShipments)): ?><p style="color: #7f8c8d;">No shipments ready.</p><?php endif; ?>
             </div>
 
             <div>
-                <?php if ($selectedPO):
+                <?php if ($selectedPO && $selectedShipment):
                     // Calculate actual receiving status based on quantities vs ORDERED
                     $allShippedReceived = ($totalReceived >= $totalShipped && $totalShipped > 0);
                     if ($totalReceived == 0) {
@@ -250,17 +265,27 @@ $conn->close();
                 <?php endif; ?>
                 
                 <div class="po-details">
-                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
-                    
+                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?>
+                        <span style="background: #3498db; color: white; padding: 3px 12px; border-radius: 10px; font-size: 13px; margin-left: 10px;">Shipment <?php echo intval($selectedShipment['shipment_number']); ?></span>
+                    </h3>
+
                     <div class="detail-row">
                         <div class="detail-item"><label>BL Number</label><span><?php echo htmlspecialchars($selectedPO['bl_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>LC Number</label><span><?php echo htmlspecialchars($selectedPO['lc_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>Container</label><span><?php echo strtoupper($selectedPO['container_type'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>Truck Load Date</label><span><?php echo $selectedPO['truck_load_date'] ? date('d-m-Y', strtotime($selectedPO['truck_load_date'])) : 'N/A'; ?></span></div>
+                        <div class="detail-item"><label>Payment Type</label><span style="color: #9b59b6;"><?php
+                            $pt = strtoupper($selectedPO['payment_type'] ?? 'N/A');
+                            $lt = $selectedPO['lc_type'] ?? '';
+                            echo $pt;
+                            if ($lt) echo ' (' . ucfirst($lt) . ')';
+                            if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
+                        ?></span></div>
                     </div>
 
                     <form method="POST">
                         <input type="hidden" name="po_id" value="<?php echo $selectedPoId; ?>">
+                        <input type="hidden" name="shipment_id" value="<?php echo $selectedShipmentId; ?>">
                         
                         <div class="form-box">
                             <h4>🏪 Store Selection</h4>
@@ -317,8 +342,8 @@ $conn->close();
                                     <td style="text-align: right;"><?php echo number_format($item['ordered_qty'], 2); ?></td>
                                     <td style="text-align: right;"><?php echo number_format($shipped, 2); ?></td>
                                     <td>
-                                        <input type="number" name="received_qty[<?php echo $item['id']; ?>]" 
-                                               value="<?php echo $received > 0 ? $received : ''; ?>" 
+                                        <input type="number" name="received_qty[<?php echo $item['id']; ?>]"
+                                               value="<?php echo $received > 0 ? $received : ($shipped > 0 ? $shipped : ''); ?>"
                                                step="0.01" min="0" max="<?php echo $shipped; ?>"
                                                placeholder="0">
                                     </td>
@@ -352,7 +377,7 @@ $conn->close();
                     </form>
                 </div>
                 <?php else: ?>
-                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a PO</h3></div>
+                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a Shipment</h3></div>
                 <?php endif; ?>
             </div>
         </div>

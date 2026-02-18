@@ -10,12 +10,10 @@ $conn = getDBConnection();
 $message = '';
 $messageType = '';
 
-// Ensure endorsed_docs_comment column exists
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS endorsed_docs_comment TEXT NULL");
-
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $shipment_id = intval($_POST['shipment_id'] ?? 0);
     $endorsed_copy_receiving_date = !empty($_POST['endorsed_copy_receiving_date']) ? $_POST['endorsed_copy_receiving_date'] : null;
     $endorsed_copy_sharing_date = !empty($_POST['endorsed_copy_sharing_date']) ? $_POST['endorsed_copy_sharing_date'] : null;
     $endorsed_docs_comment = trim($_POST['endorsed_docs_comment'] ?? '');
@@ -30,26 +28,53 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
             $messageType = 'success';
         }
         $stmt->close();
+
+        // Update shipment current_step
+        if ($shipment_id > 0) {
+            $stmtShip = $conn->prepare("UPDATE shipments SET current_step = 'docs_endorsed_shared' WHERE id = ?");
+            $stmtShip->bind_param("i", $shipment_id);
+            $stmtShip->execute();
+            $stmtShip->close();
+        }
     }
 }
 
-$selectedPoId = intval($_GET['po_id'] ?? 0);
+$selectedPoId = intval($_GET['po_id'] ?? ($_POST['po_id'] ?? 0));
+$selectedShipmentId = intval($_GET['shipment_id'] ?? ($_POST['shipment_id'] ?? 0));
 $selectedPO = null;
+$selectedShipment = null;
+
 if ($selectedPoId > 0) {
     $poResult = $conn->query("SELECT po.*, r.req_no, r.department FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId");
     if ($poResult) $selectedPO = $poResult->fetch_assoc();
 }
 
-// Get POs with Road/Air/EPZ/Local shipment (shipment done, not sea)
+// Load selected shipment data
+if ($selectedShipmentId > 0) {
+    $shipRes = $conn->query("SELECT * FROM shipments WHERE id = $selectedShipmentId");
+    if ($shipRes) $selectedShipment = $shipRes->fetch_assoc();
+}
+
+// Get shipment count for this PO
+$shipmentCount = 0;
+if ($selectedPO) {
+    $scRes = $conn->query("SELECT COUNT(*) as cnt FROM shipments WHERE po_id = $selectedPoId");
+    if ($scRes && $scRow = $scRes->fetch_assoc()) $shipmentCount = intval($scRow['cnt']);
+    if ($shipmentCount == 0) $shipmentCount = 1;
+}
+
+// Get pending shipments: finance_done + non-sea modes
 $pendingPOs = [];
 $pendingResult = $conn->query("
-    SELECT po.*, r.req_no, r.department, SUM(pi.total_amount) as total_amount
-    FROM purchase_orders po
+    SELECT po.*, r.req_no, r.department, s.id as shipment_id, s.shipment_number, s.shipment_mode,
+           s.bl_number as s_bl_number, s.ship_on_board_date as s_ship_date, s.truck_receipt_number as s_truck_receipt,
+           s.airway_bill_number as s_airway_bill, s.invoice_amount as s_invoice_amount
+    FROM shipments s
+    JOIN purchase_orders po ON po.id = s.po_id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
-    LEFT JOIN po_items pi ON po.id = pi.po_id
-    WHERE po.shipment_mode IN ('by_road', 'by_air', 'from_epz', 'from_local_warehouse')
-    AND (po.bl_number IS NOT NULL OR po.truck_receipt_number IS NOT NULL OR po.airway_bill_number IS NOT NULL)
-    GROUP BY po.id ORDER BY po.ship_on_board_date DESC
+    WHERE s.current_step = 'finance_done'
+      AND s.shipment_mode != 'by_sea'
+    ORDER BY s.ship_on_board_date DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
 $conn->close();
@@ -96,11 +121,11 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>Non-Sea Shipments</h3>
+                <h3>Pending Shipments</h3>
                 <?php foreach ($pendingPOs as $po): ?>
-                <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='10-commercial-endorsed-docs.php?po_id=<?php echo $po['id']; ?>'">
-                    <h4><?php echo htmlspecialchars($po['po_no']); ?>
-                        <?php echo $po['endorsed_copy_sharing_date'] ? '<span class="badge-done">✓ Done</span>' : '<span class="badge-pending">Pending</span>'; ?>
+                <div class="po-card <?php echo ($selectedPoId == $po['id'] && $selectedShipmentId == $po['shipment_id']) ? 'active' : ''; ?>" onclick="location.href='10-commercial-endorsed-docs.php?po_id=<?php echo $po['id']; ?>&shipment_id=<?php echo $po['shipment_id']; ?>'">
+                    <h4><?php echo htmlspecialchars($po['po_no']); ?> - Shipment <?php echo intval($po['shipment_number']); ?>
+                        <span class="badge-pending">Pending</span>
                     </h4>
                     <p><strong>Mode:</strong>
                         <?php
@@ -112,26 +137,36 @@ $conn->close();
                         ?>
                         <span class="<?php echo $badgeClass; ?>"><?php echo $mode; ?></span>
                     </p>
-                    <p><strong>Doc:</strong> <?php echo htmlspecialchars($po['truck_receipt_number'] ?? $po['airway_bill_number'] ?? 'N/A'); ?></p>
-                    <p><strong>Shipment:</strong> <?php echo $po['ship_on_board_date'] ? date('d-m-Y', strtotime($po['ship_on_board_date'])) : 'N/A'; ?></p>
+                    <p><strong>Doc:</strong> <?php echo htmlspecialchars($po['s_truck_receipt'] ?? $po['s_airway_bill'] ?? 'N/A'); ?></p>
+                    <p><strong>Shipment:</strong> <?php echo $po['s_ship_date'] ? date('d-m-Y', strtotime($po['s_ship_date'])) : 'N/A'; ?></p>
                 </div>
                 <?php endforeach; ?>
-                <?php if (empty($pendingPOs)): ?><p style="color: #7f8c8d;">No POs ready.</p><?php endif; ?>
+                <?php if (empty($pendingPOs)): ?><p style="color: #7f8c8d;">No shipments ready.</p><?php endif; ?>
             </div>
 
             <div>
-                <?php if ($selectedPO): ?>
+                <?php if ($selectedPO && $selectedShipment): ?>
                 <div class="po-details">
-                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
+                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?>
+                        <span style="background: #3498db; color: white; padding: 3px 12px; border-radius: 10px; font-size: 13px; margin-left: 10px;">Shipment <?php echo intval($selectedShipment['shipment_number']); ?> of <?php echo $shipmentCount; ?></span>
+                    </h3>
                     <div class="detail-row">
-                        <div class="detail-item"><label>Shipment Mode</label><span style="color: #17a2b8;"><?php echo strtoupper(str_replace('_', ' ', $selectedPO['shipment_mode'])); ?></span></div>
-                        <div class="detail-item"><label>Document Number</label><span><?php echo htmlspecialchars($selectedPO['truck_receipt_number'] ?? $selectedPO['airway_bill_number'] ?? 'N/A'); ?></span></div>
+                        <div class="detail-item"><label>Shipment Mode</label><span style="color: #17a2b8;"><?php echo strtoupper(str_replace('_', ' ', $selectedShipment['shipment_mode'])); ?></span></div>
+                        <div class="detail-item"><label>Document Number</label><span><?php echo htmlspecialchars($selectedShipment['truck_receipt_number'] ?? $selectedShipment['airway_bill_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>LC Number</label><span><?php echo htmlspecialchars($selectedPO['lc_number'] ?? 'N/A'); ?></span></div>
-                        <div class="detail-item"><label>Shipment Date</label><span><?php echo $selectedPO['ship_on_board_date'] ? date('d-m-Y', strtotime($selectedPO['ship_on_board_date'])) : 'N/A'; ?></span></div>
+                        <div class="detail-item"><label>Shipment Date</label><span><?php echo $selectedShipment['ship_on_board_date'] ? date('d-m-Y', strtotime($selectedShipment['ship_on_board_date'])) : 'N/A'; ?></span></div>
+                        <div class="detail-item"><label>Payment Type</label><span style="color: #9b59b6;"><?php
+                            $pt = strtoupper($selectedPO['payment_type'] ?? 'N/A');
+                            $lt = $selectedPO['lc_type'] ?? '';
+                            echo $pt;
+                            if ($lt) echo ' (' . ucfirst($lt) . ')';
+                            if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
+                        ?></span></div>
                     </div>
 
                     <form method="POST">
                         <input type="hidden" name="po_id" value="<?php echo $selectedPoId; ?>">
+                        <input type="hidden" name="shipment_id" value="<?php echo $selectedShipmentId; ?>">
 
                         <div class="form-box">
                             <h4>📋 Endorsed Copy Document Tracking</h4>
@@ -156,13 +191,13 @@ $conn->close();
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
                             <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
                             <?php if ($selectedPO['endorsed_copy_sharing_date']): ?>
-                            <a href="14-bond-department.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary">Next: Bond Department →</a>
+                            <a href="14-bond-department.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Bond Department →</a>
                             <?php endif; ?>
                         </div>
                     </form>
                 </div>
                 <?php else: ?>
-                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a PO</h3></div>
+                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a shipment</h3></div>
                 <?php endif; ?>
             </div>
         </div>

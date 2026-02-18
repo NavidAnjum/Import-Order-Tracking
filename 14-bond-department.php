@@ -13,50 +13,64 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
-    $bond_type_selection = trim($_POST['bond_type_selection'] ?? '');
+    $shipment_id = intval($_POST['shipment_id'] ?? 0);
+    $import_type = trim($_POST['import_type'] ?? '');
     $bond_clearance_date = !empty($_POST['bond_clearance_date']) ? $_POST['bond_clearance_date'] : null;
     $bond_clearance_remarks = trim($_POST['bond_clearance_remarks'] ?? '');
-    
-    if ($po_id > 0 && $bond_type_selection) {
-        $newStatus = ($bond_type_selection == 'btma') ? 'pending_finance_btma' : 'bond_proapto_processing';
-        $stmt = $conn->prepare("UPDATE purchase_orders SET 
-            bond_type_selection = ?, bond_clearance_date = ?, bond_clearance_remarks = ?,
+
+    if ($po_id > 0 && $import_type) {
+        $newStatus = 'bond_cleared';
+        $stmt = $conn->prepare("UPDATE purchase_orders SET
+            import_type = ?, bond_clearance_date = ?, bond_clearance_remarks = ?,
             status = ?, updated_at = NOW() WHERE id = ?");
-        $stmt->bind_param("ssssi", $bond_type_selection, $bond_clearance_date, $bond_clearance_remarks, $newStatus, $po_id);
+        $stmt->bind_param("ssssi", $import_type, $bond_clearance_date, $bond_clearance_remarks, $newStatus, $po_id);
         if ($stmt->execute()) {
-            if ($bond_type_selection == 'btma') {
-                $message = 'BTMA selected - Routing to Finance Department!';
-            } else {
-                $message = 'Bond Proapto selected - Update items then route to Logistics!';
-            }
+            $message = 'Bond clearance saved! Ready for Finance.';
             $messageType = 'success';
+            // Advance shipment current_step
+            if ($shipment_id > 0) {
+                $conn->query("UPDATE shipments SET current_step = 'bond_cleared' WHERE id = $shipment_id");
+            }
         }
         $stmt->close();
     }
 }
 
 $selectedPoId = intval($_GET['po_id'] ?? 0);
+$selectedShipmentId = intval($_GET['shipment_id'] ?? ($_POST['shipment_id'] ?? 0));
 $selectedPO = null;
+$selectedShipment = null;
 $poItems = [];
 
 if ($selectedPoId > 0) {
     $poResult = $conn->query("SELECT po.*, r.req_no, r.department FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId");
     if ($poResult) $selectedPO = $poResult->fetch_assoc();
-    
-    $itemsResult = $conn->query("SELECT pi.*, si.shipped_qty FROM po_items pi LEFT JOIN shipment_items si ON pi.id = si.po_item_id WHERE pi.po_id = $selectedPoId");
+
+    $itemsResult = $conn->query("SELECT pi.*, si.shipped_qty FROM po_items pi LEFT JOIN shipment_items si ON pi.id = si.po_item_id AND si.shipment_id = $selectedShipmentId WHERE pi.po_id = $selectedPoId");
     if ($itemsResult) { while ($item = $itemsResult->fetch_assoc()) { $poItems[] = $item; } }
 }
 
-// Get POs needing bond clearance
-$pendingPOs = [];
+// Fetch selected shipment
+if ($selectedShipmentId > 0 && $selectedPoId > 0) {
+    $shipRes = $conn->query("SELECT * FROM shipments WHERE id = $selectedShipmentId AND po_id = $selectedPoId");
+    if ($shipRes) $selectedShipment = $shipRes->fetch_assoc();
+}
+
+// Get shipments needing bond clearance:
+// Sea shipments come from step 12 (coordination_done), non-sea from step 10b (docs_endorsed_shared)
+$pendingShipments = [];
 $pendingResult = $conn->query("
-    SELECT po.*, r.req_no, r.department
-    FROM purchase_orders po
+    SELECT s.*, po.po_no, po.supplier_name, po.import_type, po.container_type, po.bl_number,
+           po.lc_number, po.payment_type, po.lc_type, po.lc_deferred_days,
+           po.bond_type_selection, po.bond_clearance_date, po.bond_clearance_remarks,
+           r.req_no, r.department
+    FROM shipments s
+    JOIN purchase_orders po ON s.po_id = po.id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
-    WHERE po.needs_bond_clearance = 1 OR po.status = 'pending_bond_clearance'
-    ORDER BY po.container_landing_date DESC
+    WHERE s.current_step IN ('coordination_done', 'docs_endorsed_shared', 'local_bank_submitted')
+    ORDER BY s.updated_at DESC
 ");
-if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingPOs[] = $row; } }
+if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingShipments[] = $row; } }
 $conn->close();
 ?>
 <?php include 'includes/head.php'; ?>
@@ -108,38 +122,48 @@ $conn->close();
 
         <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
             <div>
-                <h3>POs Needing Clearance</h3>
-                <?php foreach ($pendingPOs as $po): ?>
-                <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" onclick="location.href='14-bond-department.php?po_id=<?php echo $po['id']; ?>'">
-                    <h4><?php echo htmlspecialchars($po['po_no']); ?> 
-                        <?php if ($po['bond_type_selection'] == 'btma'): ?>
+                <h3>Pending Shipments</h3>
+                <?php foreach ($pendingShipments as $ship): ?>
+                <div class="po-card <?php echo ($selectedShipmentId == $ship['id']) ? 'active' : ''; ?>" onclick="location.href='14-bond-department.php?po_id=<?php echo $ship['po_id']; ?>&shipment_id=<?php echo $ship['id']; ?>'">
+                    <h4><?php echo htmlspecialchars($ship['po_no']); ?> - Shipment <?php echo $ship['shipment_number']; ?>
+                        <?php if ($ship['bond_type_selection'] == 'btma'): ?>
                             <span class="badge-btma">BTMA</span>
-                        <?php elseif ($po['bond_type_selection'] == 'bond_proapto'): ?>
+                        <?php elseif ($ship['bond_type_selection'] == 'bond_proapto'): ?>
                             <span class="badge-proapto">Proapto</span>
                         <?php else: ?>
                             <span class="badge-pending">Pending</span>
                         <?php endif; ?>
                     </h4>
-                    <p><strong>Import Type:</strong> <?php echo strtoupper($po['import_type'] ?? 'N/A'); ?></p>
-                    <p><strong>Container:</strong> <?php echo strtoupper($po['container_type'] ?? 'N/A'); ?></p>
-                    <p><strong>BL:</strong> <?php echo htmlspecialchars($po['bl_number'] ?? 'N/A'); ?></p>
+                    <p><strong>Mode:</strong> <?php echo ucwords(str_replace('_', ' ', $ship['shipment_mode'] ?? 'N/A')); ?></p>
+                    <p><strong>Container:</strong> <?php echo strtoupper($ship['container_type'] ?? 'N/A'); ?></p>
+                    <p><strong>BL:</strong> <?php echo htmlspecialchars($ship['bl_number'] ?? 'N/A'); ?></p>
                 </div>
                 <?php endforeach; ?>
-                <?php if (empty($pendingPOs)): ?><p style="color: #7f8c8d;">No POs need clearance.</p><?php endif; ?>
+                <?php if (empty($pendingShipments)): ?><p style="color: #7f8c8d;">No shipments need clearance.</p><?php endif; ?>
             </div>
 
             <div>
-                <?php if ($selectedPO): ?>
+                <?php if ($selectedPO && $selectedShipment): ?>
                 <div class="po-details">
-                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
-                    
+                    <h3>PO: <?php echo htmlspecialchars($selectedPO['po_no']); ?>
+                        <span style="background: #3498db; color: white; padding: 3px 12px; border-radius: 10px; font-size: 13px; margin-left: 10px;">Shipment <?php echo $selectedShipment['shipment_number']; ?></span>
+                    </h3>
+
                     <div class="detail-row">
                         <div class="detail-item"><label>Import Type</label><span><?php echo strtoupper($selectedPO['import_type'] ?? 'N/A'); ?></span></div>
+                        <div class="detail-item"><label>Shipment Mode</label><span><?php echo ucwords(str_replace('_', ' ', $selectedShipment['shipment_mode'] ?? $selectedPO['shipment_mode'] ?? 'N/A')); ?></span></div>
                         <div class="detail-item"><label>Container Type</label><span><?php echo strtoupper($selectedPO['container_type'] ?? 'N/A'); ?></span></div>
-                        <div class="detail-item"><label>BL Number</label><span><?php echo htmlspecialchars($selectedPO['bl_number'] ?? 'N/A'); ?></span></div>
+                        <div class="detail-item"><label>BL Number</label><span><?php echo htmlspecialchars($selectedShipment['bl_number'] ?? $selectedPO['bl_number'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>LC Number</label><span><?php echo htmlspecialchars($selectedPO['lc_number'] ?? 'N/A'); ?></span></div>
+                        <div class="detail-item"><label>Payment Type</label><span style="color: #9b59b6;"><?php
+                            $pt = strtoupper($selectedPO['payment_type'] ?? 'N/A');
+                            $lt = $selectedPO['lc_type'] ?? '';
+                            echo $pt;
+                            if ($lt) echo ' (' . ucfirst($lt) . ')';
+                            if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
+                        ?></span></div>
                     </div>
-                    
+
                     <!-- Items Table -->
                     <h4>Shipped Items</h4>
                     <table class="items-table">
@@ -157,42 +181,52 @@ $conn->close();
 
                     <form method="POST">
                         <input type="hidden" name="po_id" value="<?php echo $selectedPoId; ?>">
-                        
-                        <div class="form-box">
-                            <h4>🎯 Select Bond Type</h4>
-                            
-                            <div class="bond-type-cards">
-                                <label class="bond-type-card <?php echo ($selectedPO['bond_type_selection'] ?? '') == 'btma' ? 'selected' : ''; ?>" onclick="this.classList.add('selected'); document.querySelector('.bond-type-card:not(:first-child)').classList.remove('selected');">
-                                    <input type="radio" name="bond_type_selection" value="btma" <?php echo ($selectedPO['bond_type_selection'] ?? '') == 'btma' ? 'checked' : ''; ?> required>
-                                    <h3>🟠 BTMA</h3>
-                                    <p>Reduced duty rate under textile scheme.<br><strong>→ Goes to Finance Dept</strong></p>
+                        <input type="hidden" name="shipment_id" value="<?php echo $selectedShipmentId; ?>">
+
+                        <!-- 1. Import Type Selection -->
+                        <div style="background: #fff; border: 2px solid #3498db; border-radius: 8px; padding: 15px; margin-top: 20px; margin-bottom: 15px;">
+                            <h4 style="margin: 0 0 15px 0; color: #2c3e50;">1️⃣ Select Import Type *</h4>
+                            <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;">
+                                <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'im4' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
+                                    <input type="radio" name="import_type" value="im4" <?php echo ($selectedPO['import_type'] ?? '') == 'im4' ? 'checked' : ''; ?> onchange="selectImportType()" required style="display: none;">
+                                    <div style="font-size: 24px;">🔵</div>
+                                    <strong>IM4</strong>
+                                    <small style="display: block; color: #7f8c8d;">Duty Paid (Full)</small>
                                 </label>
-                                
-                                <label class="bond-type-card <?php echo ($selectedPO['bond_type_selection'] ?? '') == 'bond_proapto' ? 'selected' : ''; ?>" onclick="this.classList.add('selected'); document.querySelector('.bond-type-card:first-child').classList.remove('selected');">
-                                    <input type="radio" name="bond_type_selection" value="bond_proapto" <?php echo ($selectedPO['bond_type_selection'] ?? '') == 'bond_proapto' ? 'checked' : ''; ?>>
-                                    <h3>🟣 Bond Proapto</h3>
-                                    <p>Update item quantities here.<br><strong>→ Returns to Logistics</strong></p>
+                                <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'im7' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
+                                    <input type="radio" name="import_type" value="im7" <?php echo ($selectedPO['import_type'] ?? '') == 'im7' ? 'checked' : ''; ?> onchange="selectImportType()" style="display: none;">
+                                    <div style="font-size: 24px;">🟣</div>
+                                    <strong>IM7</strong>
+                                    <small style="display: block; color: #7f8c8d;">Bonded (Duty Free)</small>
+                                </label>
+                                <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'btma' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
+                                    <input type="radio" name="import_type" value="btma" <?php echo ($selectedPO['import_type'] ?? '') == 'btma' ? 'checked' : ''; ?> onchange="selectImportType()" style="display: none;">
+                                    <div style="font-size: 24px;">🟠</div>
+                                    <strong>BTMA</strong>
+                                    <small style="display: block; color: #7f8c8d;">Reduced Duty</small>
                                 </label>
                             </div>
-                            
+                        </div>
+
+                        <!-- 2. Clearance Details -->
+                        <div style="background: #f8f9fa; border-radius: 8px; padding: 15px; margin-bottom: 15px;">
+                            <h4 style="margin: 0 0 15px 0; color: #2c3e50;">2️⃣ Clearance Details</h4>
                             <div class="form-group">
                                 <label>Bond Clearance Date</label>
                                 <input type="date" name="bond_clearance_date" value="<?php echo $selectedPO['bond_clearance_date'] ?? ''; ?>">
                             </div>
-                            
                             <div class="form-group">
                                 <label>Remarks</label>
                                 <textarea name="bond_clearance_remarks" rows="3" placeholder="Any notes..."><?php echo htmlspecialchars($selectedPO['bond_clearance_remarks'] ?? ''); ?></textarea>
                             </div>
                         </div>
-                        
+
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
                             <button type="submit" name="save_data" class="btn btn-success">💾 Save & Route</button>
-                            <a href="15-finance-btma.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary">Next: Finance →</a>
+                            <a href="15-finance-btma.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Finance →</a>
                         </div>
-                        
+
                         <div style="background: #f8f9fa; border-radius: 8px; padding: 15px; margin-top: 15px;">
-                            <h4 style="margin: 0 0 10px 0;">📋 Routing Guide</h4>
                             <p style="margin: 0; font-size: 13px; color: #7f8c8d;">
                                 <strong>Next:</strong> Finance → Truck Loading → Store Receiving
                             </p>
@@ -200,10 +234,35 @@ $conn->close();
                     </form>
                 </div>
                 <?php else: ?>
-                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a PO</h3></div>
+                <div style="text-align: center; padding: 50px; color: #7f8c8d;"><h3>👈 Select a Shipment</h3></div>
                 <?php endif; ?>
             </div>
         </div>
     </div>
 </main>
+<script>
+function selectImportType() {
+    document.querySelectorAll('input[name="import_type"]').forEach(r => {
+        const card = r.closest('.import-type-card');
+        if (r.checked) {
+            card.style.borderColor = '#27ae60';
+            card.style.background = '#d4edda';
+        } else {
+            card.style.borderColor = '#ddd';
+            card.style.background = 'white';
+        }
+    });
+}
+
+// Initialize card styles on page load
+document.addEventListener('DOMContentLoaded', function() {
+    document.querySelectorAll('input[name="import_type"]').forEach(r => {
+        const card = r.closest('.import-type-card');
+        if (r.checked) {
+            card.style.borderColor = '#27ae60';
+            card.style.background = '#d4edda';
+        }
+    });
+});
+</script>
 <?php include 'includes/footer.php'; ?>
