@@ -43,6 +43,10 @@ $hasPoItemsReqId = columnExists($conn, 'po_items', 'requisition_id');
 
 // Helper: find matching raw material for a PO item
 // $rmHsCodeMap: array of rm_id => [hs_code1, hs_code2, ...] from material_hs_codes table
+function normalizeHsCode($value) {
+    return preg_replace('/[^0-9]/', '', trim((string)$value));
+}
+
 function splitHsCodes($value) {
     $value = trim((string)$value);
     if ($value === '') return [];
@@ -50,13 +54,16 @@ function splitHsCodes($value) {
     $parts = preg_split('/\s*(?:,|&|;|\r\n|\r|\n)\s*/', $value);
     $codes = [];
     foreach ($parts as $part) {
-        $norm = preg_replace('/[^0-9]/', '', $part);
+        $norm = normalizeHsCode($part);
         if ($norm !== '') $codes[] = $norm;
     }
     return array_values(array_unique($codes));
 }
 
 function hsCodesMatch($itemCode, $bondCode) {
+    $itemCode = normalizeHsCode($itemCode);
+    $bondCode = normalizeHsCode($bondCode);
+
     if ($itemCode === '' || $bondCode === '') return false;
     if ($itemCode === $bondCode) return true;
     if (strlen($bondCode) >= 4 && strpos($itemCode, $bondCode) === 0) return true;
