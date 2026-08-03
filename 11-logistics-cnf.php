@@ -13,6 +13,7 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $doc_sent_to_cnf_date = !empty($_POST['doc_sent_to_cnf_date']) ? $_POST['doc_sent_to_cnf_date'] : null;
     $cnf_agent_name = trim($_POST['cnf_agent_name'] ?? '');
     $cnf_advance_amount = floatval($_POST['cnf_advance_amount'] ?? 0);
@@ -21,7 +22,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     if ($po_id > 0) {
         $stmt = $conn->prepare("UPDATE purchase_orders SET
             doc_sent_to_cnf_date = ?, cnf_agent_name = ?, cnf_advance_amount = ?, cnf_comment = ?,
-            status = 'cnf_processing', updated_at = NOW() WHERE id = ?");
+            updated_at = NOW() WHERE id = ?");
         $stmt->bind_param("ssdsi", $doc_sent_to_cnf_date, $cnf_agent_name, $cnf_advance_amount, $cnf_comment, $po_id);
         if ($stmt->execute()) {
             $message = 'CNF details saved!';
@@ -29,10 +30,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
         }
         $stmt->close();
 
-        // Update shipment current_step
-        $shipment_id = intval($_POST['shipment_id'] ?? 0);
-        if ($shipment_id > 0) {
-            $conn->query("UPDATE shipments SET current_step = 'cnf_done' WHERE id = $shipment_id");
+        if ($action === 'submit') {
+            $conn->query("UPDATE purchase_orders SET status='cnf_processing', updated_at=NOW() WHERE id=$po_id");
+            // Update shipment current_step
+            $shipment_id = intval($_POST['shipment_id'] ?? 0);
+            if ($shipment_id > 0) {
+                $conn->query("UPDATE shipments SET current_step = 'cnf_done' WHERE id = $shipment_id");
+            }
         }
     }
 }
@@ -148,6 +152,9 @@ $conn->close();
                             if ($lt) echo ' (' . ucfirst($lt) . ')';
                             if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
                         ?></span></div>
+                        <?php if (!empty($selectedShipment['invoice_amount']) && floatval($selectedShipment['invoice_amount']) > 0): ?>
+                        <div class="detail-item"><label>Invoice Amount</label><span style="color: #27ae60; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedShipment['invoice_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
                     </div>
 
                     <form method="POST">
@@ -166,7 +173,7 @@ $conn->close();
                                     <input type="text" name="cnf_agent_name" value="<?php echo htmlspecialchars($selectedPO['cnf_agent_name'] ?? ''); ?>" placeholder="Enter CNF agent name">
                                 </div>
                                 <div class="form-group">
-                                    <label>Advance Amount (৳)</label>
+                                    <label>Advance Amount (<?php echo htmlspecialchars($selectedPO['currency'] ?? 'BDT'); ?>)</label>
                                     <input type="number" name="cnf_advance_amount" value="<?php echo $selectedPO['cnf_advance_amount'] ?? ''; ?>" step="0.01" placeholder="CNF advance">
                                 </div>
                             </div>
@@ -177,7 +184,9 @@ $conn->close();
                         </div>
 
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
-                            <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
+                            <input type="hidden" name="save_data" value="1">
+                            <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                            <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                             <?php if ($selectedPO['cnf_agent_name']): ?>
                             <a href="12-logistics-coordination.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Logistics Coordination →</a>
                             <?php endif; ?>

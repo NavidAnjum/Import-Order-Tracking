@@ -11,76 +11,303 @@ $user = getCurrentUser();
 $message = '';
 $messageType = '';
 
-// Helper: find matching raw material for a PO item (by HS code then name)
-function findMatchingRM($item, $rawMats) {
-    $itemCode = trim($item['item_code'] ?? '');
-    $itemName = strtolower(trim($item['item_name'] ?? ''));
-    // Normalize: strip dots/spaces for comparison
-    $itemCodeNorm = str_replace(['.', ' '], '', $itemCode);
+function tableExists($conn, $table) {
+    $safe = $conn->real_escape_string($table);
+    $res = $conn->query("SHOW TABLES LIKE '$safe'");
+    return $res && $res->num_rows > 0;
+}
 
-    // Try HS code matching first
+function columnExists($conn, $table, $column) {
+    if (!tableExists($conn, $table)) {
+        return false;
+    }
+    $safeTable = $conn->real_escape_string($table);
+    $safeCol = $conn->real_escape_string($column);
+    $res = $conn->query("SHOW COLUMNS FROM `$safeTable` LIKE '$safeCol'");
+    return $res && $res->num_rows > 0;
+}
+
+$hasMaterialHsCodes = tableExists($conn, 'material_hs_codes');
+$hasMasterItems = tableExists($conn, 'master_items');
+$hasRawMaterials = tableExists($conn, 'raw_materials');
+$hasPoBondType = columnExists($conn, 'purchase_orders', 'bond_type');
+$hasPoBondStatus = columnExists($conn, 'purchase_orders', 'bond_status');
+$hasPoBondRemarks = columnExists($conn, 'purchase_orders', 'bond_remarks');
+$hasPoBondApprovalDate = columnExists($conn, 'purchase_orders', 'bond_approval_date');
+$hasPoIm7Option = columnExists($conn, 'purchase_orders', 'im7_option');
+$hasPoItemsMatchedRmId = columnExists($conn, 'po_items', 'matched_rm_id');
+$hasPoItemsHsCode = columnExists($conn, 'po_items', 'hs_code');
+$hasPoItemsBondUnitName = columnExists($conn, 'po_items', 'bond_unit_name');
+$hasBondTransactions = tableExists($conn, 'bond_transactions');
+$hasPoItemsReqId = columnExists($conn, 'po_items', 'requisition_id');
+
+// Helper: find matching raw material for a PO item
+// $rmHsCodeMap: array of rm_id => [hs_code1, hs_code2, ...] from material_hs_codes table
+function splitHsCodes($value) {
+    $value = trim((string)$value);
+    if ($value === '') return [];
+
+    $parts = preg_split('/\s*(?:,|&|;|\r\n|\r|\n)\s*/', $value);
+    $codes = [];
+    foreach ($parts as $part) {
+        $norm = preg_replace('/[^0-9]/', '', $part);
+        if ($norm !== '') $codes[] = $norm;
+    }
+    return array_values(array_unique($codes));
+}
+
+function hsCodesMatch($itemCode, $bondCode) {
+    if ($itemCode === '' || $bondCode === '') return false;
+    if ($itemCode === $bondCode) return true;
+    if (strlen($bondCode) >= 4 && strpos($itemCode, $bondCode) === 0) return true;
+    if (strlen($itemCode) >= 4 && strpos($bondCode, $itemCode) === 0) return true;
+    return strlen($itemCode) >= 4 && strlen($bondCode) >= 4 && substr($itemCode, 0, 4) === substr($bondCode, 0, 4);
+}
+
+function getRawMaterialById($rawMats, $rmId) {
+    $targetId = intval($rmId);
+    if ($targetId <= 0) return null;
     foreach ($rawMats as $rm) {
-        $hsCode = trim($rm['hs_code'] ?? '');
-        $hsCodeNorm = str_replace(['.', ' '], '', $hsCode);
+        if (intval($rm['id'] ?? 0) === $targetId) {
+            return $rm;
+        }
+    }
+    return null;
+}
 
-        if ($itemCodeNorm !== '' && $hsCodeNorm !== '') {
-            // Exact match
-            if ($itemCodeNorm === $hsCodeNorm) return $rm;
-            // Prefix match (item_code starts with hs_code or vice versa)
-            if (strlen($hsCodeNorm) >= 4 && strpos($itemCodeNorm, $hsCodeNorm) === 0) return $rm;
-            if (strlen($itemCodeNorm) >= 4 && strpos($hsCodeNorm, $itemCodeNorm) === 0) return $rm;
-            // First 4 digits match (tariff heading)
-            if (strlen($itemCodeNorm) >= 4 && strlen($hsCodeNorm) >= 4 && substr($itemCodeNorm, 0, 4) === substr($hsCodeNorm, 0, 4)) return $rm;
+function getBondOrgUnit($item) {
+    $bondUnit = trim((string)($item['bond_unit_name'] ?? ''));
+    if ($bondUnit !== '') {
+        return $bondUnit;
+    }
+
+    $fallback = trim((string)($item['req_unit_name'] ?? ''));
+    if ($fallback !== '') {
+        return $fallback;
+    }
+
+    return trim((string)($item['uom'] ?? ''));
+}
+
+function hasExplicitBondOrgUnit($item) {
+    return trim((string)($item['bond_unit_name'] ?? '')) !== '';
+}
+
+function normalizeBondReferenceDate($value) {
+    $value = trim((string)$value);
+    if ($value === '') {
+        return date('Y-m-d');
+    }
+
+    $ts = strtotime($value);
+    return $ts ? date('Y-m-d', $ts) : date('Y-m-d');
+}
+
+function isRawMaterialActiveForDate($rm, $referenceDate) {
+    $referenceDate = normalizeBondReferenceDate($referenceDate);
+    $startDate = !empty($rm['prappota_start_date']) ? date('Y-m-d', strtotime($rm['prappota_start_date'])) : '';
+    $expiryDate = !empty($rm['prappota_expiry_date']) ? date('Y-m-d', strtotime($rm['prappota_expiry_date'])) : '';
+
+    if ($startDate !== '' && $referenceDate < $startDate) {
+        return false;
+    }
+    if ($expiryDate !== '' && $referenceDate > $expiryDate) {
+        return false;
+    }
+
+    return true;
+}
+
+function getRawMaterialDateStatus($rm, $referenceDate) {
+    $referenceDate = normalizeBondReferenceDate($referenceDate);
+    $startDate = !empty($rm['prappota_start_date']) ? date('Y-m-d', strtotime($rm['prappota_start_date'])) : '';
+    $expiryDate = !empty($rm['prappota_expiry_date']) ? date('Y-m-d', strtotime($rm['prappota_expiry_date'])) : '';
+
+    if ($startDate !== '' && $referenceDate < $startDate) {
+        return 'not_started';
+    }
+    if ($expiryDate !== '' && $referenceDate > $expiryDate) {
+        return 'expired';
+    }
+
+    return 'active';
+}
+
+function explainBondMatchFailure($item, $rawMats, $rmHsCodeMap = [], $referenceDate = null) {
+    $referenceDate = normalizeBondReferenceDate($referenceDate ?? date('Y-m-d'));
+    $itemHsCode = trim($item['hs_code'] ?? '');
+    $itemUnit = strtolower(getBondOrgUnit($item));
+    $itemHsCodes = splitHsCodes($itemHsCode);
+
+    if (empty($itemHsCodes)) {
+        return 'No HS code on PO item.';
+    }
+
+    $dateMatched = [];
+    foreach ($rawMats as $rm) {
+        $hsCodes = $rmHsCodeMap[$rm['id']] ?? [];
+        foreach ($hsCodes as $hsCode) {
+            foreach (splitHsCodes($hsCode) as $bondHsNorm) {
+                foreach ($itemHsCodes as $itemHsNorm) {
+                    if (hsCodesMatch($itemHsNorm, $bondHsNorm)) {
+                        $dateMatched[] = $rm;
+                        break 3;
+                    }
+                }
+            }
         }
     }
 
-    // Fallback: name matching
-    foreach ($rawMats as $rm) {
-        $rmName = strtolower(trim($rm['description'] ?? ''));
-        if ($itemName !== '' && $rmName !== '') {
-            if (strpos($itemName, $rmName) !== false || strpos($rmName, $itemName) !== false) return $rm;
+    if (empty($dateMatched)) {
+        return 'No Bond Master HS code match.';
+    }
+
+    $activeCandidates = [];
+    foreach ($dateMatched as $rm) {
+        if (isRawMaterialActiveForDate($rm, $referenceDate)) {
+            $activeCandidates[] = $rm;
+        }
+    }
+
+    if (empty($activeCandidates)) {
+        $allExpired = true;
+        foreach ($dateMatched as $rm) {
+            if (getRawMaterialDateStatus($rm, $referenceDate) !== 'expired') {
+                $allExpired = false;
+                break;
+            }
+        }
+        if ($allExpired) {
+            return 'Bond date expired.';
+        }
+        return 'Bond validity date not active.';
+    }
+
+    if ($itemUnit !== '') {
+        foreach ($activeCandidates as $rm) {
+            if (strtolower(trim($rm['unit_name'] ?? '')) === $itemUnit) {
+                return 'No issue';
+            }
+        }
+        return 'No Match';
+    }
+
+    return 'No active bond match.';
+}
+
+function formatBondApprovalItemLabel($item) {
+    $itemName = trim((string)($item['item_name'] ?? ''));
+    $orderedQty = floatval($item['ordered_qty'] ?? 0);
+    $unit = trim((string)($item['uom'] ?? ''));
+
+    $label = $itemName !== '' ? $itemName : trim((string)($item['item_code'] ?? ''));
+    if ($orderedQty > 0 || $unit !== '') {
+        $label .= ' (' . number_format($orderedQty, 2);
+        if ($unit !== '') {
+            $label .= ' ' . $unit;
+        }
+        $label .= ')';
+    }
+
+    return $label;
+}
+
+function summarizeBondApprovalIssues($issueGroups) {
+    $messages = [];
+
+    if (!empty($issueGroups['expired'])) {
+        $messages[] = 'Bond Entitlement expired for: ' . implode('; ', $issueGroups['expired']) . '. Please update the Bond entitlement validity date range.';
+    }
+    if (!empty($issueGroups['not_active'])) {
+        $messages[] = 'Bond Entitlement is not active yet for: ' . implode('; ', $issueGroups['not_active']) . '. Please check the Bond Master start date.';
+    }
+    if (!empty($issueGroups['no_hs'])) {
+        $messages[] = 'No Bond Master HS code match found for: ' . implode('; ', $issueGroups['no_hs']) . '. Please check the HS code in Bond Master.';
+    }
+    if (!empty($issueGroups['unit_mismatch'])) {
+        $messages[] = 'Bond Master org unit mismatch found for: ' . implode('; ', $issueGroups['unit_mismatch']) . '. Please check the org unit mapping in Bond Master.';
+    }
+    if (!empty($issueGroups['no_match'])) {
+        $messages[] = 'No active Bond Master match found for: ' . implode('; ', $issueGroups['no_match']) . '. Please check HS code, unit, and bond validity date range in Bond Master.';
+    }
+    if (!empty($issueGroups['insufficient'])) {
+        $messages[] = 'Insufficient Bond Entitlement balance for: ' . implode('; ', $issueGroups['insufficient']) . '. Please increase quota or choose a different IM7 option.';
+    }
+
+    return implode(' ', $messages);
+}
+
+function findMatchingRM($item, $rawMats, $rmHsCodeMap = [], $referenceDate = null) {
+    $itemHsCode = trim($item['hs_code'] ?? '');
+    $itemUnit = strtolower(getBondOrgUnit($item));
+    $itemHsCodes = splitHsCodes($itemHsCode);
+    $referenceDate = normalizeBondReferenceDate($referenceDate ?? date('Y-m-d'));
+
+    // Try HS code matching against each raw material group's HS codes
+    if (!empty($itemHsCodes)) {
+        $hsMatches = [];
+        foreach ($rawMats as $rm) {
+            if (!isRawMaterialActiveForDate($rm, $referenceDate)) {
+                continue;
+            }
+            $hsCodes = $rmHsCodeMap[$rm['id']] ?? [];
+            foreach ($hsCodes as $hsCode) {
+                foreach (splitHsCodes($hsCode) as $bondHsNorm) {
+                    foreach ($itemHsCodes as $itemHsNorm) {
+                        if (hsCodesMatch($itemHsNorm, $bondHsNorm)) {
+                            $hsMatches[] = $rm;
+                            break 3;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!empty($hsMatches)) {
+            if ($itemUnit !== '') {
+                foreach ($hsMatches as $rm) {
+                    if (strtolower(trim($rm['unit_name'] ?? '')) === $itemUnit) {
+                        return $rm;
+                    }
+                }
+                return null;
+            }
+
+            return $hsMatches[0];
         }
     }
 
     return null;
 }
 
-// Auto-propagate: fill matched_rm_id for items that share item_code with already-matched items
-$conn->query("UPDATE po_items p1
-    JOIN (SELECT item_code, matched_rm_id FROM po_items WHERE matched_rm_id IS NOT NULL AND matched_rm_id > 0 AND item_code IS NOT NULL AND item_code != '' GROUP BY item_code) p2
-    ON p1.item_code = p2.item_code
-    SET p1.matched_rm_id = p2.matched_rm_id
-    WHERE p1.matched_rm_id IS NULL OR p1.matched_rm_id = 0");
-
-// Handle manual RM matching - propagate to all items with same item_code
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_rm_match'])) {
-    $item_id = intval($_POST['item_id'] ?? 0);
-    $rm_id = intval($_POST['rm_id'] ?? 0);
-    $redirect_po = intval($_POST['redirect_po'] ?? 0);
-    if ($item_id > 0 && $rm_id > 0) {
-        // Get the item_code of this item
-        $codeRes = $conn->query("SELECT item_code FROM po_items WHERE id = $item_id");
-        $itemCode = ($codeRes && $row = $codeRes->fetch_assoc()) ? $row['item_code'] : '';
-
-        // Update this item
-        $stmt = $conn->prepare("UPDATE po_items SET matched_rm_id = ? WHERE id = ?");
-        $stmt->bind_param("ii", $rm_id, $item_id);
-        $stmt->execute();
-        $stmt->close();
-
-        // Propagate to ALL items with same item_code that don't have a match yet
-        if ($itemCode !== '') {
-            $stmt2 = $conn->prepare("UPDATE po_items SET matched_rm_id = ? WHERE item_code = ? AND (matched_rm_id IS NULL OR matched_rm_id = 0)");
-            $stmt2->bind_param("is", $rm_id, $itemCode);
-            $stmt2->execute();
-            $stmt2->close();
-        }
-
-        if ($redirect_po > 0) {
-            header("Location: 2.5-bond-processing.php?po_id=$redirect_po&msg=linked");
-            exit;
-        }
+function resolveMatchedRM($item, $rawMats, $rmHsCodeMap = [], $referenceDate = null) {
+    $referenceDate = normalizeBondReferenceDate($referenceDate ?? date('Y-m-d'));
+    $manualMatch = getRawMaterialById($rawMats, $item['matched_rm_id'] ?? 0);
+    if ($manualMatch && isRawMaterialActiveForDate($manualMatch, $referenceDate)) {
+        return $manualMatch;
     }
+
+    return findMatchingRM($item, $rawMats, $rmHsCodeMap, $referenceDate);
+}
+
+// Build HS code map and master items lookup (used in approval + display)
+$_rmHsCodeMap = [];
+if ($hasMaterialHsCodes) {
+    $_hsRes = $conn->query("SELECT material_id, hs_code FROM material_hs_codes");
+    if ($_hsRes) { while ($_r = $_hsRes->fetch_assoc()) { $_rmHsCodeMap[intval($_r['material_id'])][] = $_r['hs_code']; } }
+}
+
+$_masterItemsMap = [];
+if ($hasMasterItems) {
+    $_miRes = $conn->query("SELECT item_code, hs_code FROM master_items WHERE hs_code IS NOT NULL AND hs_code != ''");
+    if ($_miRes) { while ($_r = $_miRes->fetch_assoc()) { $_masterItemsMap[$_r['item_code']] = $_r['hs_code']; } }
+}
+
+// Build flat list of all HS codes with their RM description for dropdown
+$_allHsCodes = [];
+if ($hasMaterialHsCodes && $hasRawMaterials) {
+    $_hsListRes = $conn->query("SELECT mhc.hs_code, rm.description FROM material_hs_codes mhc JOIN raw_materials rm ON rm.id = mhc.material_id ORDER BY mhc.hs_code");
+    if ($_hsListRes) { while ($_r = $_hsListRes->fetch_assoc()) { $_allHsCodes[] = $_r; } }
 }
 
 // Handle quota update
@@ -89,7 +316,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_quota'])) {
     $new_quota = floatval($_POST['new_quota'] ?? 0);
     $reason = trim($_POST['reason'] ?? '');
     
-    if ($material_id > 0 && $new_quota >= 0) {
+    if (!$hasRawMaterials) {
+        $message = 'Raw materials table is not available on this database schema yet.';
+        $messageType = 'error';
+    } elseif ($material_id > 0 && $new_quota >= 0) {
         $stmt = $conn->prepare("UPDATE raw_materials SET remaining_balance = ?, updated_at = NOW() WHERE id = ?");
         $stmt->bind_param("di", $new_quota, $material_id);
         
@@ -118,7 +348,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
 
     // Check previous status to prevent double deduction
     $prevBondStatus = null;
-    if ($po_id > 0) {
+    if ($po_id > 0 && $hasPoBondStatus) {
         $prevCheck = $conn->query("SELECT bond_status FROM purchase_orders WHERE id = $po_id");
         if ($prevCheck && $prevRow = $prevCheck->fetch_assoc()) {
             $prevBondStatus = $prevRow['bond_status'];
@@ -126,50 +356,156 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
     }
 
     if ($po_id > 0) {
+        $reqJoinExpr = $hasPoItemsReqId ? "COALESCE(rd.requisition_id, pi.requisition_id)" : "rd.requisition_id";
+        $approvalIssues = [
+            'expired' => [],
+            'not_active' => [],
+            'no_hs' => [],
+            'unit_mismatch' => [],
+            'no_match' => [],
+            'insufficient' => [],
+        ];
+        if ($bond_status == 'approved' && $prevBondStatus != 'approved' && $hasRawMaterials) {
+            $rmAllForValidation = [];
+            $rmValidationResult = $conn->query("SELECT id, description, remaining_balance, unit_name, prappota_start_date, prappota_expiry_date FROM raw_materials");
+            if ($rmValidationResult) {
+                while ($rm = $rmValidationResult->fetch_assoc()) {
+                    $rmAllForValidation[] = $rm;
+                }
+            }
+
+            $itemColsForValidation = "pi.id, pi.item_code, pi.item_name, pi.uom, pi.ordered_qty,
+                COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name";
+            if ($hasPoItemsMatchedRmId) $itemColsForValidation .= ", matched_rm_id";
+            if ($hasPoItemsHsCode) $itemColsForValidation .= ", hs_code";
+            $validationItemsResult = $conn->query("
+                SELECT $itemColsForValidation
+                FROM po_items pi
+                LEFT JOIN requisition_details rd ON rd.id = pi.requisition_detail_id
+                LEFT JOIN requisitions r ON r.id = $reqJoinExpr
+                WHERE pi.po_id = $po_id
+            ");
+            if ($validationItemsResult) {
+                while ($item = $validationItemsResult->fetch_assoc()) {
+                    if (empty($item['hs_code']) && !empty($item['item_code']) && isset($_masterItemsMap[$item['item_code']])) {
+                        $item['hs_code'] = $_masterItemsMap[$item['item_code']];
+                    }
+
+                    $matched = resolveMatchedRM($item, $rmAllForValidation, $_rmHsCodeMap, $bond_approval_date);
+                    if (!$matched) {
+                        $failureReason = explainBondMatchFailure($item, $rmAllForValidation, $_rmHsCodeMap, $bond_approval_date);
+                        $label = formatBondApprovalItemLabel($item);
+                        if ($failureReason === 'Bond date expired.') {
+                            $approvalIssues['expired'][] = $label;
+                        } elseif ($failureReason === 'Bond validity date not active.') {
+                            $approvalIssues['not_active'][] = $label;
+                        } elseif ($failureReason === 'No Bond Master HS code match.') {
+                            $approvalIssues['no_hs'][] = $label;
+                        } elseif ($failureReason === 'No Match') {
+                            $approvalIssues['unit_mismatch'][] = $label;
+                        } else {
+                            $approvalIssues['no_match'][] = $label;
+                        }
+                        continue;
+                    }
+
+                    if ($import_type === 'im7' && $im7_option === 'current_entitlement') {
+                        $orderedQty = floatval($item['ordered_qty'] ?? 0);
+                        $remainingBalance = floatval($matched['remaining_balance'] ?? 0);
+                        $unit = trim((string)($item['uom'] ?? ''));
+                        if ($orderedQty > $remainingBalance) {
+                            $approvalIssues['insufficient'][] = formatBondApprovalItemLabel($item)
+                                . ' (required: ' . number_format($orderedQty, 2) . ($unit !== '' ? ' ' . $unit : '')
+                                . ', available: ' . number_format($remainingBalance, 2) . ($unit !== '' ? ' ' . $unit : '') . ')';
+                        }
+                    }
+                }
+            }
+        }
+
+        $hasApprovalIssues = false;
+        foreach ($approvalIssues as $group) {
+            if (!empty($group)) {
+                $hasApprovalIssues = true;
+                break;
+            }
+        }
+
+        if ($hasApprovalIssues) {
+            $message = 'Bond approval blocked. ' . summarizeBondApprovalIssues($approvalIssues);
+            $messageType = 'error';
+        } else {
         // Update with import_type and IM7 option
         $stmt = $conn->prepare("UPDATE purchase_orders SET
             import_type = ?, im7_option = ?, bond_status = ?, bond_remarks = ?, bond_approval_date = ?,
             status = CASE WHEN ? = 'approved' THEN 'bond_approved' ELSE 'bond_rejected' END,
             updated_at = NOW() WHERE id = ?");
-        $stmt->bind_param("ssssssi", $import_type, $im7_option, $bond_status, $bond_remarks, $bond_approval_date, $bond_status, $po_id);
+        if ($stmt) {
+            $stmt->bind_param("ssssssi", $import_type, $im7_option, $bond_status, $bond_remarks, $bond_approval_date, $bond_status, $po_id);
+        }
         
-        if ($stmt->execute()) {
+        if ($stmt && $stmt->execute()) {
             // Deduct from raw materials if newly approved (prevent double deduction)
-            if ($bond_status == 'approved' && $prevBondStatus != 'approved') {
+            if ($bond_status == 'approved' && $prevBondStatus != 'approved' && $hasRawMaterials) {
                 // Load all raw materials for matching
                 $rmAll = [];
-                $rmResult = $conn->query("SELECT id, hs_code, description, remaining_balance FROM raw_materials");
+                $rmResult = $conn->query("SELECT id, description, remaining_balance, unit_name, prappota_start_date, prappota_expiry_date FROM raw_materials");
                 if ($rmResult) { while ($rm = $rmResult->fetch_assoc()) { $rmAll[] = $rm; } }
 
-                // Build cross-PO item_code → rm_id lookup for deduction
-                $codeRmMap = [];
-                $mapRes = $conn->query("SELECT DISTINCT item_code, matched_rm_id FROM po_items WHERE matched_rm_id IS NOT NULL AND matched_rm_id > 0 AND item_code IS NOT NULL AND item_code != ''");
-                if ($mapRes) { while ($mr = $mapRes->fetch_assoc()) { $codeRmMap[$mr['item_code']] = $mr['matched_rm_id']; } }
+                $poReqId = null;
+                $poNoForLog = '';
+                $poInfoResult = $conn->query("SELECT requisition_id, po_no FROM purchase_orders WHERE id = $po_id");
+                if ($poInfoResult && $poInfo = $poInfoResult->fetch_assoc()) {
+                    $poReqId = !empty($poInfo['requisition_id']) ? intval($poInfo['requisition_id']) : null;
+                    $poNoForLog = $poInfo['po_no'] ?? '';
+                }
 
-                $itemsResult = $conn->query("SELECT id, item_code, item_name, ordered_qty, matched_rm_id FROM po_items WHERE po_id = $po_id");
+                $itemCols = "pi.id, pi.item_code, pi.item_name, pi.uom, pi.ordered_qty,
+                    COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name";
+                if ($hasPoItemsMatchedRmId) $itemCols .= ", matched_rm_id";
+                if ($hasPoItemsHsCode) $itemCols .= ", hs_code";
+                $itemsResult = $conn->query("
+                    SELECT $itemCols
+                    FROM po_items pi
+                    LEFT JOIN requisition_details rd ON rd.id = pi.requisition_detail_id
+                    LEFT JOIN requisitions r ON r.id = $reqJoinExpr
+                    WHERE pi.po_id = $po_id
+                ");
                 while ($item = $itemsResult->fetch_assoc()) {
                     $qty = floatval($item['ordered_qty']);
-                    // 1. Own manual match
-                    $matched = null;
-                    if (!empty($item['matched_rm_id'])) {
-                        foreach ($rmAll as $rm) {
-                            if ($rm['id'] == $item['matched_rm_id']) { $matched = $rm; break; }
-                        }
+                    // Prefer the HS code selected on this PO item, then fall back to master_items.
+                    if (empty($item['hs_code']) && !empty($item['item_code']) && isset($_masterItemsMap[$item['item_code']])) {
+                        $item['hs_code'] = $_masterItemsMap[$item['item_code']];
                     }
-                    // 2. Cross-PO same item_code match
-                    if (!$matched && !empty($item['item_code']) && isset($codeRmMap[$item['item_code']])) {
-                        foreach ($rmAll as $rm) {
-                            if ($rm['id'] == $codeRmMap[$item['item_code']]) { $matched = $rm; break; }
-                        }
-                    }
-                    // 3. Auto-match
-                    if (!$matched) $matched = findMatchingRM($item, $rmAll);
+                    $matched = resolveMatchedRM($item, $rmAll, $_rmHsCodeMap, $bond_approval_date);
                     if ($matched && $qty > 0) {
-                        $newBalance = max(0, floatval($matched['remaining_balance']) - $qty);
+                        $balanceBefore = floatval($matched['remaining_balance']);
+                        $newBalance = max(0, $balanceBefore - $qty);
                         $stmtD = $conn->prepare("UPDATE raw_materials SET remaining_balance = ?, updated_at = NOW() WHERE id = ?");
                         $stmtD->bind_param("di", $newBalance, $matched['id']);
                         $stmtD->execute();
                         $stmtD->close();
+
+                        if ($hasPoItemsMatchedRmId && empty($item['matched_rm_id'])) {
+                            $stmtM = $conn->prepare("UPDATE po_items SET matched_rm_id = ? WHERE id = ?");
+                            if ($stmtM) {
+                                $stmtM->bind_param("ii", $matched['id'], $item['id']);
+                                $stmtM->execute();
+                                $stmtM->close();
+                            }
+                        }
+
+                        if ($hasBondTransactions) {
+                            $notes = "Auto deducted on bond approval for PO {$poNoForLog}; item {$item['item_code']}; HS " . ($item['hs_code'] ?? '');
+                            $stmtT = $conn->prepare("INSERT INTO bond_transactions (material_id, requisition_id, transaction_type, quantity, balance_before, balance_after, notes, created_by) VALUES (?, ?, 'deduction', ?, ?, ?, ?, ?)");
+                            if ($stmtT) {
+                                $createdBy = intval($user['id'] ?? 0);
+                                $stmtT->bind_param("iidddsi", $matched['id'], $poReqId, $qty, $balanceBefore, $newBalance, $notes, $createdBy);
+                                $stmtT->execute();
+                                $stmtT->close();
+                            }
+                        }
+
                         // Update local array so subsequent items see updated balance
                         foreach ($rmAll as &$r) {
                             if ($r['id'] == $matched['id']) { $r['remaining_balance'] = $newBalance; break; }
@@ -182,10 +518,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
             $message = 'Bond ' . ($bond_status == 'approved' ? 'approved' : 'rejected') . ' successfully!';
             $messageType = 'success';
         } else {
-            $message = 'Error: ' . $stmt->error;
+            $message = 'Error: ' . ($stmt ? $stmt->error : $conn->error);
             $messageType = 'error';
         }
-        $stmt->close();
+        if ($stmt) {
+            $stmt->close();
+        }
+        }
     }
 }
 
@@ -203,17 +542,27 @@ $selectedPO = null;
 $poItems = [];
 
 if ($selectedPoId > 0) {
+    $bondTypeFilter = $hasPoBondType ? "AND (po.bond_type IS NULL OR po.bond_type != 'no_bond')" : "";
+    $reqJoinExpr = $hasPoItemsReqId ? "COALESCE(rd.requisition_id, pi.requisition_id)" : "rd.requisition_id";
     $poResult = $conn->query("
-        SELECT po.*, r.req_no, r.department, r.buyer 
+        SELECT po.*, r.req_no, r.department, r.buyer
         FROM purchase_orders po
         LEFT JOIN requisitions r ON po.requisition_id = r.id
         WHERE po.id = $selectedPoId
+        $bondTypeFilter
     ");
     if ($poResult && $poResult->num_rows > 0) {
         $selectedPO = $poResult->fetch_assoc();
     }
     
-    $itemsResult = $conn->query("SELECT * FROM po_items WHERE po_id = $selectedPoId");
+    $itemsResult = $conn->query("
+        SELECT pi.*,
+               COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name
+        FROM po_items pi
+        LEFT JOIN requisition_details rd ON rd.id = pi.requisition_detail_id
+        LEFT JOIN requisitions r ON r.id = $reqJoinExpr
+        WHERE pi.po_id = $selectedPoId
+    ");
     if ($itemsResult) {
         while ($item = $itemsResult->fetch_assoc()) {
             $poItems[] = $item;
@@ -221,16 +570,22 @@ if ($selectedPoId > 0) {
     }
 }
 
+$bondReferenceDate = normalizeBondReferenceDate($selectedPO['bond_approval_date'] ?? date('Y-m-d'));
+
 // Get all pending POs for bond review
 $pendingPOs = [];
+$pendingBondStatusFilter = $hasPoBondStatus ? "AND (po.bond_status IS NULL OR po.bond_status = 'pending')" : "";
+$pendingBondTypeFilter = $hasPoBondType ? "AND (po.bond_type IS NULL OR po.bond_type != 'no_bond')" : "";
 $pendingResult = $conn->query("
     SELECT po.*, r.req_no, r.department, 
            COUNT(pi.id) as item_count, SUM(pi.total_amount) as total_amount
     FROM purchase_orders po
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     LEFT JOIN po_items pi ON po.id = pi.po_id
-    WHERE po.date_sent_to_bond IS NOT NULL 
-    AND (po.bond_status IS NULL OR po.bond_status = 'pending')
+    WHERE po.date_sent_to_bond IS NOT NULL
+    $pendingBondStatusFilter
+    AND (po.import_type IS NULL OR po.import_type != 'local')
+    $pendingBondTypeFilter
     GROUP BY po.id
     ORDER BY po.date_sent_to_bond DESC
 ");
@@ -242,11 +597,29 @@ if ($pendingResult) {
 
 // Get all raw materials for quota management
 $rawMaterials = [];
-$rmResult = $conn->query("SELECT * FROM raw_materials ORDER BY description");
-if ($rmResult) {
-    while ($rm = $rmResult->fetch_assoc()) {
-        $rawMaterials[] = $rm;
+if ($hasRawMaterials) {
+    if ($hasMaterialHsCodes) {
+        $rmResult = $conn->query("
+            SELECT rm.*, GROUP_CONCAT(mhc.hs_code SEPARATOR ', ') AS hs_codes
+            FROM raw_materials rm
+            LEFT JOIN material_hs_codes mhc ON rm.id = mhc.material_id
+            GROUP BY rm.id
+            ORDER BY rm.description
+        ");
+    } else {
+        $rmResult = $conn->query("SELECT *, NULL AS hs_codes FROM raw_materials ORDER BY description");
     }
+    if ($rmResult) {
+        while ($rm = $rmResult->fetch_assoc()) {
+            $rawMaterials[] = $rm;
+        }
+    }
+}
+// Build label→id map for JS lookup
+$rmLabelMap = [];
+foreach ($rawMaterials as $rm) {
+    $label = $rm['description'] . ' (' . number_format($rm['remaining_balance'], 0) . ')';
+    $rmLabelMap[$label] = intval($rm['id']);
 }
 
 $conn->close();
@@ -305,6 +678,31 @@ $conn->close();
     .items-table th { background: #2c3e50; color: white; padding: 12px; text-align: left; }
     .items-table td { padding: 10px; border: 1px solid #ddd; }
     .items-table tr:nth-child(even) { background: #f9f9f9; }
+    .bond-layout { display: grid; grid-template-columns: minmax(280px, 350px) minmax(0, 1fr); gap: 20px; align-items: start; }
+    .bond-layout > div { min-width: 0; }
+    .bond-table-wrap { width: 100%; max-width: 100%; overflow-x: auto; overflow-y: hidden; border: 1px solid #d8e2ec; border-radius: 8px; margin-top: 12px; }
+    .bond-items-table { width: 100%; min-width: 900px; table-layout: fixed; margin-top: 0; }
+    .bond-items-table th { vertical-align: middle; white-space: nowrap; }
+    .bond-items-table td { vertical-align: top; background: #fff; overflow-wrap: anywhere; word-break: break-word; }
+    .bond-items-table tbody tr.has-issue td { background: #fff5f5; }
+    .bond-items-table .bond-col-code { width: 13%; }
+    .bond-items-table .bond-col-name { width: 21%; }
+    .bond-items-table .bond-col-hs { width: 10%; }
+    .bond-items-table .bond-col-qty { width: 10%; }
+    .bond-items-table .bond-col-balance { width: 13%; background: #9b59b6; }
+    .bond-items-table .bond-col-status { width: 10%; text-align: center; background: #9b59b6; }
+    .bond-code { display: block; white-space: normal; word-break: break-word; line-height: 1.5; font-size: 11px; color: #26384a; }
+    .bond-name { font-weight: 600; color: #24384f; line-height: 1.35; }
+    .bond-match { display: block; margin-top: 6px; color: #8e44ad; font-size: 11px; line-height: 1.35; }
+    .bond-help { display: block; margin-top: 6px; color: #c0392b; font-size: 11px; line-height: 1.35; }
+    .bond-number { text-align: right; font-weight: 600; white-space: nowrap; }
+    .bond-unit { display: block; margin-top: 3px; color: #607080; font-size: 11px; font-weight: 500; }
+    .bond-balance-cell { background: #f6edfb !important; }
+    .bond-status { display: inline-flex; align-items: center; justify-content: center; width: 100%; max-width: 86px; min-width: 0; padding: 5px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; box-sizing: border-box; }
+    .bond-status.ok { background: #e8f8ef; color: #1f8f53; }
+    .bond-status.insufficient { background: #fde8ec; color: #d9304f; }
+    .bond-status.missing { background: #fff4db; color: #9a6700; }
+    .bond-total-row td { background: #2c3e50 !important; color: white; border-color: #2c3e50; }
     
     /* PO Details */
     .po-details { background: white; border: 2px solid #3498db; border-radius: 8px; padding: 20px; }
@@ -343,6 +741,20 @@ $conn->close();
     .modal-content { background: white; border-radius: 8px; padding: 25px; width: 90%; max-width: 500px; }
     .modal-content h3 { margin-top: 0; }
     .modal-close { float: right; font-size: 24px; cursor: pointer; color: #999; }
+    @media (max-width: 1200px) {
+        .bond-layout { grid-template-columns: minmax(260px, 320px) minmax(0, 1fr); }
+        .po-details { padding: 16px; }
+    }
+    @media (max-width: 980px) {
+        .bond-layout { grid-template-columns: 1fr; }
+        .bond-items-table { min-width: 820px; }
+    }
+    @media (max-width: 640px) {
+        .bond-items-table { min-width: 760px; }
+        .items-table th, .items-table td { padding: 8px; }
+        .detail-row { gap: 14px; }
+        .detail-item { min-width: 120px; }
+    }
 </style>
 
 <main class="main-content">
@@ -363,16 +775,20 @@ $conn->close();
 
         <!-- Tab 1: Pending POs -->
         <div id="tab-pending" class="tab-content active">
-            <div style="display: grid; grid-template-columns: 350px 1fr; gap: 20px;">
+            <div class="bond-layout">
                 <!-- PO List -->
                 <div>
                     <h3 style="margin-top: 0;">Pending for Bond Review</h3>
+                    <input type="text" id="searchPO" placeholder="Search PO, Req, Supplier..."
+                           style="width: 100%; padding: 8px 12px; border: 1px solid #ddd; border-radius: 5px; margin-bottom: 10px; font-size: 13px;"
+                           onkeyup="filterPOCards(this.value)">
                     <?php if (!empty($pendingPOs)): ?>
                         <?php foreach ($pendingPOs as $po): ?>
-                        <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" 
+                        <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>"
+                             data-search="<?php echo htmlspecialchars(strtolower($po['po_no'] . ' ' . $po['req_no'] . ' ' . ($po['supplier_name'] ?? ''))); ?>"
                              onclick="window.location.href='2.5-bond-processing.php?po_id=<?php echo $po['id']; ?>'">
                             <div class="po-card-header">
-                                <h4><?php echo htmlspecialchars($po['po_no']); ?></h4>
+                                <h4>PO Number: <?php echo htmlspecialchars($po['po_no']); ?></h4>
                                 <span class="badge badge-<?php echo $po['import_type'] ?? 'im4'; ?>">
                                     <?php echo strtoupper($po['import_type'] ?? 'N/A'); ?>
                                 </span>
@@ -380,7 +796,7 @@ $conn->close();
                             <div class="po-card-body">
                                 <p><strong>Req:</strong> <?php echo htmlspecialchars($po['req_no']); ?></p>
                                 <p><strong>Supplier:</strong> <?php echo htmlspecialchars($po['supplier_name'] ?? 'N/A'); ?></p>
-                                <p><strong>Items:</strong> <?php echo $po['item_count']; ?> | <strong>Amount:</strong> ৳<?php echo number_format($po['total_amount'] ?? 0, 2); ?></p>
+                                <p><strong>Items:</strong> <?php echo $po['item_count']; ?> | <strong>Amount:</strong> <?php echo formatCurrency($po['total_amount'] ?? 0, $po['currency'] ?? 'BDT'); ?></p>
                                 <p><strong>Sent:</strong> <?php echo $po['date_sent_to_bond'] ? date('d-m-Y', strtotime($po['date_sent_to_bond'])) : 'N/A'; ?></p>
                             </div>
                         </div>
@@ -394,7 +810,7 @@ $conn->close();
                 <div>
                     <?php if ($selectedPO): ?>
                     <div class="po-details">
-                        <h3>PO Details: <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
+                        <h3>PO Details: PO Number <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
                         
                         <div class="detail-row">
                             <div class="detail-item">
@@ -432,17 +848,19 @@ $conn->close();
 
                         <!-- Items Table with Bond Quota -->
                         <h4 style="margin-top: 20px;">PO Items & Bond Quota Check</h4>
-                        <table class="items-table">
+                        <div class="bond-table-wrap">
+                        <table class="items-table bond-items-table">
                             <thead>
                                 <tr>
-                                    <th>Item Code</th>
-                                    <th>Item Name</th>
-                                    <th>Ordered Qty</th>
-                                    <th style="background: #9b59b6;">Bond Balance</th>
-                                    <th style="background: #9b59b6;">After Order</th>
-                                    <th style="background: #9b59b6;">Status</th>
-                                    <th>Unit Price</th>
-                                    <th>Total</th>
+                                    <th class="bond-col-code">Item Code</th>
+                                    <th class="bond-col-name">Item Name</th>
+                                    <th class="bond-col-hs">HS Code</th>
+                                    <th class="bond-col-qty">Ordered Qty</th>
+                                    <th class="bond-col-balance">Bond Balance</th>
+                                    <th class="bond-col-balance">After Order</th>
+                                    <th class="bond-col-status">Status</th>
+                                    <th class="bond-col-qty">Unit Price</th>
+                                    <th class="bond-col-qty">Total</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -452,7 +870,9 @@ $conn->close();
                                 
                                 // Load raw materials for matching
                                 $rawMatsConn = getDBConnection();
-                                $rawMatsResult = $rawMatsConn->query("SELECT id, hs_code, description, remaining_balance, unit_name FROM raw_materials");
+                                $rawMatsResult = $hasRawMaterials
+                                    ? $rawMatsConn->query("SELECT id, description, remaining_balance, unit_name, prappota_start_date, prappota_expiry_date FROM raw_materials")
+                                    : false;
                                 $rawMats = [];
                                 if ($rawMatsResult) {
                                     while ($rm = $rawMatsResult->fetch_assoc()) {
@@ -461,47 +881,18 @@ $conn->close();
                                 }
                                 $rawMatsConn->close();
                                 
-                                // Build lookup: item_code → matched_rm_id from any item with same code
-                                $codeToRmId = [];
-                                foreach ($poItems as $pi) {
-                                    if (!empty($pi['matched_rm_id']) && !empty($pi['item_code'])) {
-                                        $codeToRmId[$pi['item_code']] = $pi['matched_rm_id'];
-                                    }
-                                }
-                                // Also check across all POs for same item_code matches
-                                $allMatchConn = getDBConnection();
-                                $allMatchRes = $allMatchConn->query("SELECT DISTINCT item_code, matched_rm_id FROM po_items WHERE matched_rm_id IS NOT NULL AND matched_rm_id > 0 AND item_code IS NOT NULL AND item_code != ''");
-                                if ($allMatchRes) {
-                                    while ($mr = $allMatchRes->fetch_assoc()) {
-                                        if (!isset($codeToRmId[$mr['item_code']])) {
-                                            $codeToRmId[$mr['item_code']] = $mr['matched_rm_id'];
-                                        }
-                                    }
-                                }
-                                $allMatchConn->close();
-
                                 foreach ($poItems as $item):
                                     $grandTotal += $item['total_amount'];
                                     $orderedQty = floatval($item['ordered_qty']);
 
-                                    // 1. Check own manual match
-                                    $matchedRM = null;
-                                    if (!empty($item['matched_rm_id'])) {
-                                        foreach ($rawMats as $rm) {
-                                            if ($rm['id'] == $item['matched_rm_id']) { $matchedRM = $rm; break; }
-                                        }
+                                    // Prefer the HS code selected on this PO item, then fall back to master_items.
+                                    $displayItem = $item;
+                                    if (empty($displayItem['hs_code']) && !empty($item['item_code']) && isset($_masterItemsMap[$item['item_code']])) {
+                                        $displayItem['hs_code'] = $_masterItemsMap[$item['item_code']];
                                     }
-                                    // 2. Check if another item with same item_code has a match
-                                    if (!$matchedRM && !empty($item['item_code']) && isset($codeToRmId[$item['item_code']])) {
-                                        $lookupId = $codeToRmId[$item['item_code']];
-                                        foreach ($rawMats as $rm) {
-                                            if ($rm['id'] == $lookupId) { $matchedRM = $rm; break; }
-                                        }
-                                    }
-                                    // 3. Auto-match by HS code / name
-                                    if (!$matchedRM) {
-                                        $matchedRM = findMatchingRM($item, $rawMats);
-                                    }
+
+                                    $matchedRM = findMatchingRM($displayItem, $rawMats, $_rmHsCodeMap, $bondReferenceDate);
+                                    $matchFailureReason = $matchedRM ? '' : explainBondMatchFailure($displayItem, $rawMats, $_rmHsCodeMap, $bondReferenceDate);
 
                                     $bondBalance = $matchedRM ? floatval($matchedRM['remaining_balance']) : null;
                                     $afterOrder = $bondBalance !== null ? $bondBalance - $orderedQty : null;
@@ -509,63 +900,55 @@ $conn->close();
                                     if ($isInsufficient) $hasQuotaIssue = true;
                                     $unit = $matchedRM ? $matchedRM['unit_name'] : $item['uom'];
                                 ?>
-                                <tr style="<?php echo $isInsufficient ? 'background: #f8d7da;' : ''; ?>">
-                                    <td><code><?php echo htmlspecialchars($item['item_code']); ?></code></td>
+                                <tr class="<?php echo ($isInsufficient || !$matchedRM) ? 'has-issue' : ''; ?>">
+                                    <td><code class="bond-code"><?php echo htmlspecialchars($item['item_code']); ?></code></td>
                                     <td>
-                                        <?php echo htmlspecialchars($item['item_name']); ?>
+                                        <span class="bond-name"><?php echo htmlspecialchars($item['item_name']); ?></span>
                                         <?php if ($matchedRM): ?>
-                                        <br><small style="color: #9b59b6;">↳ <?php echo htmlspecialchars($matchedRM['description']); ?> (HS: <?php echo htmlspecialchars($matchedRM['hs_code'] ?? ''); ?>)</small>
+                                        <span class="bond-match">Matched: <?php echo htmlspecialchars($matchedRM['description']); ?></span>
                                         <?php endif; ?>
                                     </td>
-                                    <td style="text-align: right; font-weight: 600;"><?php echo number_format($orderedQty, 2); ?> <?php echo $unit; ?></td>
-                                    <td style="text-align: right; background: #f3e8fd;">
+                                    <td><code><?php echo htmlspecialchars($displayItem['hs_code'] ?? '-'); ?></code></td>
+                                    <td class="bond-number"><?php echo number_format($orderedQty, 2); ?><span class="bond-unit"><?php echo htmlspecialchars($unit); ?></span></td>
+                                    <td class="bond-number bond-balance-cell">
                                         <?php if ($bondBalance !== null): ?>
-                                            <strong><?php echo number_format($bondBalance, 2); ?></strong> <?php echo $unit; ?>
+                                            <?php echo number_format($bondBalance, 2); ?><span class="bond-unit"><?php echo htmlspecialchars($unit); ?></span>
                                         <?php else: ?>
-                                            <span style="color: #999;">No match</span>
-                                            <br><small><a href="#" onclick="this.nextElementSibling.style.display='block'; this.style.display='none'; return false;" style="color:#9b59b6; font-size:10px;">Link RM</a>
-                                            <form method="POST" style="display:none; margin-top:3px;">
-                                                <input type="hidden" name="item_id" value="<?php echo $item['id']; ?>">
-                                                <input type="hidden" name="redirect_po" value="<?php echo $selectedPoId; ?>">
-                                                <select name="rm_id" style="font-size:10px; padding:2px; max-width:140px;" onchange="if(this.value) this.form.submit();">
-                                                    <option value="">-- Select --</option>
-                                                    <?php foreach ($rawMats as $rm): ?>
-                                                    <option value="<?php echo $rm['id']; ?>"><?php echo htmlspecialchars($rm['description']); ?> (<?php echo number_format($rm['remaining_balance'], 0); ?>)</option>
-                                                    <?php endforeach; ?>
-                                                </select>
-                                                <input type="hidden" name="save_rm_match" value="1">
-                                            </form></small>
+                                            <span style="color: #999;"><?php echo htmlspecialchars($matchFailureReason !== '' ? $matchFailureReason : 'No active match'); ?></span>
+                                        <?php endif; ?>
+                                        <?php if (!$matchedRM): ?>
                                         <?php endif; ?>
                                     </td>
-                                    <td style="text-align: right; background: #f3e8fd; font-weight: 600; color: <?php echo $isInsufficient ? '#dc3545' : '#27ae60'; ?>;">
+                                    <td class="bond-number bond-balance-cell" style="color: <?php echo $isInsufficient ? '#dc3545' : '#27ae60'; ?>;">
                                         <?php if ($afterOrder !== null): ?>
-                                            <?php echo number_format($afterOrder, 2); ?> <?php echo $unit; ?>
+                                            <?php echo number_format($afterOrder, 2); ?><span class="bond-unit"><?php echo htmlspecialchars($unit); ?></span>
                                         <?php else: ?>
                                             -
                                         <?php endif; ?>
                                     </td>
-                                    <td style="text-align: center; background: #f3e8fd;">
+                                    <td class="bond-balance-cell" style="text-align: center;">
                                         <?php if ($bondBalance === null): ?>
-                                            <span style="color: #f39c12;">⚠️ N/A</span>
+                                            <span class="bond-status missing"><?php echo htmlspecialchars($matchFailureReason === 'Bond date expired.' ? 'Expired' : 'No Match'); ?></span>
                                         <?php elseif ($isInsufficient): ?>
-                                            <span style="color: #dc3545; font-weight: 600;">❌ Insufficient</span>
+                                            <span class="bond-status insufficient">Insufficient</span>
                                         <?php else: ?>
-                                            <span style="color: #27ae60; font-weight: 600;">✅ OK</span>
+                                            <span class="bond-status ok">OK</span>
                                         <?php endif; ?>
                                     </td>
-                                    <td style="text-align: right;">৳<?php echo number_format($item['unit_price'], 2); ?></td>
-                                    <td style="text-align: right; font-weight: 600;">৳<?php echo number_format($item['total_amount'], 2); ?></td>
+                                    <td class="bond-number"><?php echo formatCurrency($item['unit_price'], $selectedPO['currency'] ?? 'BDT'); ?></td>
+                                    <td class="bond-number"><?php echo formatCurrency($item['total_amount'], $selectedPO['currency'] ?? 'BDT'); ?></td>
                                 </tr>
                                 <?php endforeach; ?>
                             </tbody>
                             <tfoot>
-                                <tr style="background: #2c3e50; color: white;">
+                                <tr class="bond-total-row">
                                     <td colspan="7" style="text-align: right; font-weight: 600;">Grand Total:</td>
-                                    <td style="text-align: right; font-weight: 600;">৳<?php echo number_format($grandTotal, 2); ?></td>
+                                    <td colspan="2" style="text-align: right; font-weight: 600;"><?php echo formatCurrency($grandTotal, $selectedPO['currency'] ?? 'BDT'); ?></td>
                                 </tr>
                             </tfoot>
                         </table>
-                        
+                        </div>
+
                         <?php if ($hasQuotaIssue && ($selectedPO['import_type'] ?? '') == 'im7'): ?>
                         <div style="background: #f8d7da; border: 2px solid #dc3545; border-radius: 8px; padding: 15px; margin-top: 15px;">
                             <h4 style="color: #721c24; margin: 0 0 10px 0;">⚠️ Quota Insufficient Warning</h4>
@@ -590,7 +973,7 @@ $conn->close();
                                 <div style="background: #fff; border: 2px solid #3498db; border-radius: 8px; padding: 15px; margin-bottom: 15px;">
                                     <h4 style="margin: 0 0 15px 0; color: #2c3e50;">1️⃣ Select Import Type *</h4>
                                     
-                                    <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;">
+                                    <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;">
                                         <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'im4' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
                                             <input type="radio" name="import_type" value="im4" <?php echo ($selectedPO['import_type'] ?? '') == 'im4' ? 'checked' : ''; ?> onchange="selectImportType('im4')" required style="display: none;">
                                             <div style="font-size: 24px;">🔵</div>
@@ -612,12 +995,7 @@ $conn->close();
                                             <small style="display: block; color: #7f8c8d;">Reduced Duty</small>
                                         </label>
 
-                                        <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'local' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
-                                            <input type="radio" name="import_type" value="local" <?php echo ($selectedPO['import_type'] ?? '') == 'local' ? 'checked' : ''; ?> onchange="selectImportType('local')" style="display: none;">
-                                            <div style="font-size: 24px;">🟢</div>
-                                            <strong>Local</strong>
-                                            <small style="display: block; color: #7f8c8d;">Domestic Purchase</small>
-                                        </label>
+
                                     </div>
                                 </div>
                                 
@@ -645,8 +1023,16 @@ $conn->close();
                                         <label style="display: flex; align-items: center; gap: 10px; padding: 12px; background: white; border: 2px solid #ddd; border-radius: 8px; cursor: pointer;">
                                             <input type="radio" name="im7_option" value="unconditional_disposal" <?php echo ($selectedPO['im7_option'] ?? '') == 'unconditional_disposal' ? 'checked' : ''; ?>>
                                             <div>
-                                                <strong>✅ Advance Entitlement </strong>
-                                                <small style="display: block; color: #7f8c8d;">Advance Entitlement</small>
+                                                <strong>✅ Deferment Condition </strong>
+                                                <small style="display: block; color: #7f8c8d;">Biyojon Shorto</small>
+                                            </div>
+                                        </label>
+
+                                        <label style="display: flex; align-items: center; gap: 10px; padding: 12px; background: white; border: 2px solid #ddd; border-radius: 8px; cursor: pointer;">
+                                            <input type="radio" name="im7_option" value="current_entitlement" <?php echo ($selectedPO['im7_option'] ?? '') == 'current_entitlement' ? 'checked' : ''; ?>>
+                                            <div>
+                                                <strong>🟠 Current Entitlement</strong>
+                                                <small style="display: block; color: #7f8c8d;">From Current Entitlement</small>
                                             </div>
                                         </label>
                                     </div>
@@ -705,22 +1091,23 @@ $conn->close();
                             <th>Material Description</th>
                             <th>HS Code</th>
                             <th>Unit</th>
-                            <th>Initial Quota</th>
-                            <th>Remaining Balance</th>
+                            <th>Initial Quota (KG)</th>
+                            <th>Remaining Balance (KG)</th>
                             <th>Usage %</th>
                             <th>Action</th>
                         </tr>
                     </thead>
                     <tbody>
                         <?php foreach ($rawMaterials as $rm): 
-                            $initial = floatval($rm['initial_quantity'] ?? $rm['remaining_balance']);
+                            $initial = floatval($rm['total_import'] ?? 0);
+                            if ($initial <= 0) $initial = floatval($rm['remaining_balance']);
                             $remaining = floatval($rm['remaining_balance']);
                             $usagePercent = $initial > 0 ? (($initial - $remaining) / $initial) * 100 : 0;
                             $isLow = $usagePercent > 80;
                         ?>
                         <tr class="<?php echo $isLow ? 'quota-low' : ''; ?>">
                             <td><strong><?php echo htmlspecialchars($rm['description']); ?></strong></td>
-                            <td><?php echo htmlspecialchars($rm['hs_code'] ?? 'N/A'); ?></td>
+                            <td><?php echo htmlspecialchars($rm['hs_codes'] ?? 'N/A'); ?></td>
                             <td><?php echo htmlspecialchars($rm['unit_name'] ?? 'KG'); ?></td>
                             <td style="text-align: right;"><?php echo number_format($initial, 2); ?></td>
                             <td style="text-align: right; font-weight: 600;"><?php echo number_format($remaining, 2); ?></td>
@@ -751,14 +1138,19 @@ $conn->close();
                 <h3>📜 Bond Approval History</h3>
                 <?php
                 $historyResult = $conn = getDBConnection();
-                $historyQuery = $conn->query("
-                    SELECT po.*, r.req_no 
-                    FROM purchase_orders po
-                    LEFT JOIN requisitions r ON po.requisition_id = r.id
-                    WHERE po.bond_status IS NOT NULL
-                    ORDER BY po.bond_approval_date DESC
-                    LIMIT 50
-                ");
+                if ($hasPoBondStatus) {
+                    $historyOrderBy = $hasPoBondApprovalDate ? "po.bond_approval_date DESC" : "po.id DESC";
+                    $historyQuery = $conn->query("
+                        SELECT po.*, r.req_no 
+                        FROM purchase_orders po
+                        LEFT JOIN requisitions r ON po.requisition_id = r.id
+                        WHERE po.bond_status IS NOT NULL
+                        ORDER BY $historyOrderBy
+                        LIMIT 50
+                    ");
+                } else {
+                    $historyQuery = false;
+                }
                 ?>
                 
                 <?php if ($historyQuery && $historyQuery->num_rows > 0): ?>
@@ -889,5 +1281,14 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 });
+
+function filterPOCards(query) {
+    query = query.toLowerCase().trim();
+    document.querySelectorAll('#tab-pending .po-card').forEach(function(card) {
+        var text = card.getAttribute('data-search') || '';
+        card.style.display = text.indexOf(query) !== -1 ? '' : 'none';
+    });
+}
 </script>
+
 <?php include 'includes/footer.php'; ?>

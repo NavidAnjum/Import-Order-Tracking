@@ -2,7 +2,11 @@
 -- Run this ONCE on the live database before deploying
 
 -- purchase_orders table - new columns
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS bank_name VARCHAR(255) NULL;
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS lc_amount DECIMAL(15,2) NULL;
 ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS po_comment TEXT NULL;
+ALTER TABLE purchase_orders ADD COLUMN transmitted_lc_comment TEXT NULL;
+ALTER TABLE purchase_orders ADD COLUMN lc_sendback_comment TEXT NULL;
 ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS payment_date DATE NULL;
 ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS shipment_comment TEXT NULL;
 ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS coo_receiving_date DATE NULL;
@@ -30,8 +34,13 @@ ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS payment_type VARCHAR(20) NU
 ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS lc_type VARCHAR(20) NULL;
 ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS lc_deferred_days INT NULL;
 
+-- finance_shipment_amounts new columns
+ALTER TABLE finance_shipment_amounts ADD COLUMN IF NOT EXISTS bank_name VARCHAR(255) NULL;
+ALTER TABLE finance_shipment_amounts ADD COLUMN IF NOT EXISTS funds_available VARCHAR(20) NULL;
+
 -- po_items table - new columns
 ALTER TABLE po_items ADD COLUMN IF NOT EXISTS matched_rm_id INT NULL;
+ALTER TABLE po_items ADD COLUMN IF NOT EXISTS bond_unit_name VARCHAR(100) NULL;
 
 -- New tables
 CREATE TABLE IF NOT EXISTS shipment_items (
@@ -305,4 +314,29 @@ CREATE TABLE IF NOT EXISTS vat_chalan_items (
     INDEX idx_chalan_id (chalan_id),
     INDEX idx_bond_status (bond_status),
     FOREIGN KEY (chalan_id) REFERENCES vat_chalans(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ========================================
+-- PO Step 2 additions: currency, declaration_no, per-item hs_code
+-- ========================================
+
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS currency VARCHAR(10) DEFAULT 'USD';
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS declaration_no VARCHAR(100) DEFAULT NULL;
+ALTER TABLE po_items ADD COLUMN IF NOT EXISTS hs_code VARCHAR(50) DEFAULT NULL;
+ALTER TABLE po_items ADD COLUMN IF NOT EXISTS declaration VARCHAR(255) DEFAULT NULL;
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS bond_type ENUM('bond','no_bond') NOT NULL DEFAULT 'bond';
+
+-- ========================================
+-- Master Items (item_code → HS code bridge)
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS master_items (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    item_code VARCHAR(100) NOT NULL,
+    item_name VARCHAR(255) NOT NULL,
+    hs_code VARCHAR(50) NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_item_code (item_code),
+    INDEX idx_hs_code (hs_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

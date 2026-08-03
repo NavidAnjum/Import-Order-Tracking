@@ -21,20 +21,24 @@ function columnExists($conn, $table, $column) {
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $lc_sharing_to_supplier_date = !empty($_POST['lc_sharing_to_supplier_date']) ? $_POST['lc_sharing_to_supplier_date'] : null;
     $lc_sharing_comment = trim($_POST['lc_sharing_comment'] ?? '');
-    
+
     if ($po_id > 0) {
         if (columnExists($conn, 'purchase_orders', 'lc_sharing_comment')) {
-            $stmt = $conn->prepare("UPDATE purchase_orders SET lc_sharing_to_supplier_date = ?, lc_sharing_comment = ?, status = 'lc_shared_supplier', updated_at = NOW() WHERE id = ?");
+            $stmt = $conn->prepare("UPDATE purchase_orders SET lc_sharing_to_supplier_date = ?, lc_sharing_comment = ?, updated_at = NOW() WHERE id = ?");
             $stmt->bind_param("ssi", $lc_sharing_to_supplier_date, $lc_sharing_comment, $po_id);
         } else {
-            $stmt = $conn->prepare("UPDATE purchase_orders SET lc_sharing_to_supplier_date = ?, status = 'lc_shared_supplier', updated_at = NOW() WHERE id = ?");
+            $stmt = $conn->prepare("UPDATE purchase_orders SET lc_sharing_to_supplier_date = ?, updated_at = NOW() WHERE id = ?");
             $stmt->bind_param("si", $lc_sharing_to_supplier_date, $po_id);
         }
         if ($stmt->execute()) {
             $message = 'LC sharing date saved!';
             $messageType = 'success';
+            if ($action === 'submit') {
+                $conn->query("UPDATE purchase_orders SET status='lc_shared_supplier', updated_at=NOW() WHERE id=$po_id");
+            }
         } else {
             $message = 'Error: ' . $stmt->error;
             $messageType = 'error';
@@ -114,7 +118,7 @@ $conn->close();
                     <p><span class="badge-lc">LC: <?php echo htmlspecialchars($po['lc_number']); ?></span></p>
                     <p><strong>Req:</strong> <?php echo htmlspecialchars($po['req_no']); ?></p>
                     <p><strong>Supplier:</strong> <?php echo htmlspecialchars($po['supplier_name'] ?? 'N/A'); ?></p>
-                    <p><strong>Amount:</strong> ৳<?php echo number_format($po['total_amount'] ?? 0, 2); ?></p>
+                    <p><strong>Amount:</strong> <?php echo formatCurrency($po['total_amount'] ?? 0, $po['currency'] ?? 'BDT'); ?></p>
                 </div>
                 <?php endforeach; ?>
                 <?php if (empty($pendingPOs)): ?><p style="color: #7f8c8d;">No POs ready for this step.</p><?php endif; ?>
@@ -152,6 +156,9 @@ $conn->close();
                             if ($lt) echo ' (' . ucfirst($lt) . ')';
                             if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
                         ?></span></div>
+                        <?php if (!empty($selectedPO['lc_amount']) && floatval($selectedPO['lc_amount']) > 0): ?>
+                        <div class="detail-item"><label>LC Amount</label><span style="color: #27ae60; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedPO['lc_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
                     </div>
 
                     <div class="form-box">
@@ -168,7 +175,9 @@ $conn->close();
                                 <textarea name="lc_sharing_comment" rows="3" placeholder="Any comments, notes, or special instructions..."><?php echo htmlspecialchars($selectedPO['lc_sharing_comment'] ?? ''); ?></textarea>
                             </div>
                             <div style="display: flex; gap: 15px;">
-                                <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
+                                <input type="hidden" name="save_data" value="1">
+                                <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                                <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                                 <?php if ($selectedPO['lc_sharing_to_supplier_date']): ?>
                                 <a href="09-shipment.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary">Next: Shipment →</a>
                                 <?php endif; ?>

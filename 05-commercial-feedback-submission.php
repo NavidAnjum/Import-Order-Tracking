@@ -12,15 +12,23 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $feedback_submission_date = !empty($_POST['feedback_submission_date']) ? $_POST['feedback_submission_date'] : null;
     $feedback_submission_comment = trim($_POST['feedback_submission_comment'] ?? '');
-    
-    if ($po_id > 0 && $feedback_submission_date) {
-        $stmt = $conn->prepare("UPDATE purchase_orders SET feedback_submission_date = ?, feedback_submission_comment = ?, status = 'feedback_submitted', updated_at = NOW() WHERE id = ?");
+
+    if ($po_id > 0 && ($action === 'save' || $feedback_submission_date)) {
+        $stmt = $conn->prepare("UPDATE purchase_orders SET feedback_submission_date = ?, feedback_submission_comment = ?, updated_at = NOW() WHERE id = ?");
         $stmt->bind_param("ssi", $feedback_submission_date, $feedback_submission_comment, $po_id);
         if ($stmt->execute()) {
-            $message = 'Feedback submission date saved!';
+            $message = 'Saved!';
             $messageType = 'success';
+            if ($action === 'submit' && $feedback_submission_date) {
+                $conn->query("UPDATE purchase_orders SET status='feedback_submitted', updated_at=NOW() WHERE id=$po_id");
+                $message = 'Feedback submission date saved!';
+            } elseif ($action === 'submit' && !$feedback_submission_date) {
+                $message = 'Please enter the Feedback Submission Date to submit.';
+                $messageType = 'error';
+            }
         } else {
             $message = 'Error: ' . $stmt->error;
             $messageType = 'error';
@@ -113,7 +121,7 @@ $conn->close();
                     <div class="po-card-body">
                         <p><strong>Req:</strong> <?php echo htmlspecialchars($po['req_no']); ?></p>
                         <p><strong>Buyer Feedback:</strong> <?php echo $po['buyer_feedback_date'] ? date('d-m-Y', strtotime($po['buyer_feedback_date'])) : 'N/A'; ?></p>
-                        <p><strong>Amount:</strong> ৳<?php echo number_format($po['total_amount'] ?? 0, 2); ?></p>
+                        <p><strong>Amount:</strong> <?php echo formatCurrency($po['total_amount'] ?? 0, $po['currency'] ?? 'BDT'); ?></p>
                     </div>
                 </div>
                 <?php endforeach; ?>
@@ -150,7 +158,7 @@ $conn->close();
                             <div class="form-grid">
                                 <div class="form-group">
                                     <label>Feedback Submission Date *</label>
-                                    <input type="date" name="feedback_submission_date" value="<?php echo $selectedPO['feedback_submission_date'] ?? ''; ?>" required>
+                                    <input type="date" name="feedback_submission_date" value="<?php echo $selectedPO['feedback_submission_date'] ?? ''; ?>" id="feedback_submission_date">
                                     <small style="color: #7f8c8d;">Date feedback submitted from Commercial to Bank</small>
                                 </div>
                             </div>
@@ -159,7 +167,9 @@ $conn->close();
                                 <textarea name="feedback_submission_comment" rows="3" placeholder="Any comments..."><?php echo htmlspecialchars($selectedPO['feedback_submission_comment'] ?? ''); ?></textarea>
                             </div>
                             <div style="display: flex; gap: 15px;">
-                                <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
+                                <input type="hidden" name="save_data" value="1">
+                                <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">⏳ Waiting</button>
+                                <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                                 <?php if ($selectedPO['feedback_submission_date']): ?>
                                 <a href="06-finance-clearing.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary">Next: Finance Clearing →</a>
                                 <?php endif; ?>
@@ -174,4 +184,16 @@ $conn->close();
         </div>
     </div>
 </main>
+<script>
+document.querySelectorAll('button[name="action"]').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+        var dateField = document.getElementById('feedback_submission_date');
+        if (this.value === 'submit' && !dateField.value) {
+            alert('Please enter the Feedback Submission Date before submitting.');
+            dateField.focus();
+            event.preventDefault();
+        }
+    });
+});
+</script>
 <?php include 'includes/footer.php'; ?>

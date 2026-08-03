@@ -11,33 +11,225 @@ $messageType = '';
 $postSavedShipmentId = 0;
 $hasShipmentNumberColumn = false;
 
-$colCheck = $conn->query("SHOW COLUMNS FROM shipments LIKE 'shipment_number'");
-if ($colCheck && $colCheck->num_rows > 0) {
-    $hasShipmentNumberColumn = true;
+function tableExists($conn, $table) {
+    $safe = $conn->real_escape_string($table);
+    $res = $conn->query("SHOW TABLES LIKE '$safe'");
+    return $res && $res->num_rows > 0;
 }
+
+function columnExists($conn, $table, $column) {
+    if (!tableExists($conn, $table)) {
+        return false;
+    }
+    $safeTable = $conn->real_escape_string($table);
+    $safeCol = $conn->real_escape_string($column);
+    $res = $conn->query("SHOW COLUMNS FROM `$safeTable` LIKE '$safeCol'");
+    return $res && $res->num_rows > 0;
+}
+
+function splitHsCodes($value) {
+    $value = trim((string)$value);
+    if ($value === '') return [];
+
+    $parts = preg_split('/\s*(?:,|&|;|\r\n|\r|\n)\s*/', $value);
+    $codes = [];
+    foreach ($parts as $part) {
+        $norm = preg_replace('/[^0-9]/', '', $part);
+        if ($norm !== '') $codes[] = $norm;
+    }
+
+    return array_values(array_unique($codes));
+}
+
+function hsCodesMatch($itemCode, $bondCode) {
+    if ($itemCode === '' || $bondCode === '') return false;
+    if ($itemCode === $bondCode) return true;
+    if (strlen($bondCode) >= 4 && strpos($itemCode, $bondCode) === 0) return true;
+    if (strlen($itemCode) >= 4 && strpos($bondCode, $itemCode) === 0) return true;
+    return strlen($itemCode) >= 4 && strlen($bondCode) >= 4 && substr($itemCode, 0, 4) === substr($bondCode, 0, 4);
+}
+
+function getRawMaterialById($rawMats, $rmId) {
+    $targetId = intval($rmId);
+    if ($targetId <= 0) return null;
+    foreach ($rawMats as $rm) {
+        if (intval($rm['id'] ?? 0) === $targetId) {
+            return $rm;
+        }
+    }
+    return null;
+}
+
+function findMatchingRM($item, $rawMats, $rmHsCodeMap = []) {
+    $itemHsCodes = splitHsCodes($item['hs_code'] ?? '');
+    $itemName = strtolower(trim($item['item_name'] ?? ''));
+
+    if (!empty($itemHsCodes)) {
+        foreach ($rawMats as $rm) {
+            $hsCodes = $rmHsCodeMap[$rm['id']] ?? [];
+            foreach ($hsCodes as $hsCode) {
+                foreach (splitHsCodes($hsCode) as $bondHsNorm) {
+                    foreach ($itemHsCodes as $itemHsNorm) {
+                        if (hsCodesMatch($itemHsNorm, $bondHsNorm)) {
+                            return $rm;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    foreach ($rawMats as $rm) {
+        $rmName = strtolower(trim($rm['description'] ?? ''));
+        if ($itemName !== '' && $rmName !== '') {
+            if (strpos($itemName, $rmName) !== false || strpos($rmName, $itemName) !== false) {
+                return $rm;
+            }
+        }
+    }
+
+    return null;
+}
+
+function resolveMatchedRM($item, $rawMats, $rmHsCodeMap = []) {
+    $manualMatch = getRawMaterialById($rawMats, $item['matched_rm_id'] ?? 0);
+    if ($manualMatch) {
+        return $manualMatch;
+    }
+
+    return findMatchingRM($item, $rawMats, $rmHsCodeMap);
+}
+
+$hasShipmentsTable = tableExists($conn, 'shipments');
+$hasShipmentItemsTable = tableExists($conn, 'shipment_items');
+$hasFinanceShipmentAmountsTable = tableExists($conn, 'finance_shipment_amounts');
+$hasRawMaterialsTable = tableExists($conn, 'raw_materials');
+$hasReceivedItemsTable = tableExists($conn, 'received_items');
+$hasMaterialHsCodesTable = tableExists($conn, 'material_hs_codes');
+$hasMasterItemsTable = tableExists($conn, 'master_items');
+$hasPoItemsMatchedRmIdColumn = columnExists($conn, 'po_items', 'matched_rm_id');
+$hasPoItemsHsCodeColumn = columnExists($conn, 'po_items', 'hs_code');
+
+$_rmHsCodeMap = [];
+if ($hasMaterialHsCodesTable) {
+    $_hsRes = $conn->query("SELECT material_id, hs_code FROM material_hs_codes");
+    if ($_hsRes) {
+        while ($_r = $_hsRes->fetch_assoc()) {
+            $_rmHsCodeMap[intval($_r['material_id'])][] = $_r['hs_code'];
+        }
+    }
+}
+
+$_masterItemsMap = [];
+if ($hasMasterItemsTable) {
+    $_miRes = $conn->query("SELECT item_code, hs_code FROM master_items WHERE hs_code IS NOT NULL AND hs_code != ''");
+    if ($_miRes) {
+        while ($_r = $_miRes->fetch_assoc()) {
+            $_masterItemsMap[$_r['item_code']] = $_r['hs_code'];
+        }
+    }
+}
+
+$shipmentColumnMap = [
+    'shipment_number' => columnExists($conn, 'shipments', 'shipment_number'),
+    'copy_doc_from_supplier_date' => columnExists($conn, 'shipments', 'copy_doc_from_supplier_date'),
+    'commercial_sharing_date' => columnExists($conn, 'shipments', 'commercial_sharing_date'),
+    'dhl_number' => columnExists($conn, 'shipments', 'dhl_number'),
+    'dhl_sharing_date' => columnExists($conn, 'shipments', 'dhl_sharing_date'),
+    'ship_on_board_date' => columnExists($conn, 'shipments', 'ship_on_board_date'),
+    'shipment_mode' => columnExists($conn, 'shipments', 'shipment_mode'),
+    'bl_number' => columnExists($conn, 'shipments', 'bl_number'),
+    'truck_receipt_number' => columnExists($conn, 'shipments', 'truck_receipt_number'),
+    'airway_bill_number' => columnExists($conn, 'shipments', 'airway_bill_number'),
+    'fcr_details' => columnExists($conn, 'shipments', 'fcr_details'),
+    'container_type' => columnExists($conn, 'shipments', 'container_type'),
+    'coo_receiving_date' => columnExists($conn, 'shipments', 'coo_receiving_date'),
+    'phytosanitary_receiving_date' => columnExists($conn, 'shipments', 'phytosanitary_receiving_date'),
+    'invoice_amount' => columnExists($conn, 'shipments', 'invoice_amount'),
+    'shipment_comment' => columnExists($conn, 'shipments', 'shipment_comment'),
+    'current_step' => columnExists($conn, 'shipments', 'current_step'),
+    'updated_at' => columnExists($conn, 'shipments', 'updated_at'),
+];
+$hasShipmentNumberColumn = $shipmentColumnMap['shipment_number'];
+
+$poColumnMap = [
+    'current_shipment_id' => columnExists($conn, 'purchase_orders', 'current_shipment_id'),
+    'shipment_count' => columnExists($conn, 'purchase_orders', 'shipment_count'),
+    'copy_doc_from_supplier_date' => columnExists($conn, 'purchase_orders', 'copy_doc_from_supplier_date'),
+    'commercial_sharing_date' => columnExists($conn, 'purchase_orders', 'commercial_sharing_date'),
+    'dhl_number' => columnExists($conn, 'purchase_orders', 'dhl_number'),
+    'dhl_sharing_date' => columnExists($conn, 'purchase_orders', 'dhl_sharing_date'),
+    'ship_on_board_date' => columnExists($conn, 'purchase_orders', 'ship_on_board_date'),
+    'shipment_mode' => columnExists($conn, 'purchase_orders', 'shipment_mode'),
+    'bl_number' => columnExists($conn, 'purchase_orders', 'bl_number'),
+    'truck_receipt_number' => columnExists($conn, 'purchase_orders', 'truck_receipt_number'),
+    'airway_bill_number' => columnExists($conn, 'purchase_orders', 'airway_bill_number'),
+    'fcr_details' => columnExists($conn, 'purchase_orders', 'fcr_details'),
+    'container_type' => columnExists($conn, 'purchase_orders', 'container_type'),
+    'coo_receiving_date' => columnExists($conn, 'purchase_orders', 'coo_receiving_date'),
+    'phytosanitary_receiving_date' => columnExists($conn, 'purchase_orders', 'phytosanitary_receiving_date'),
+    'invoice_amount' => columnExists($conn, 'purchase_orders', 'invoice_amount'),
+    'shipment_comment' => columnExists($conn, 'purchase_orders', 'shipment_comment'),
+    'original_doc_receiving_date' => columnExists($conn, 'purchase_orders', 'original_doc_receiving_date'),
+    'original_doc_collection_date' => columnExists($conn, 'purchase_orders', 'original_doc_collection_date'),
+    'doc_shared_to_logistics_date' => columnExists($conn, 'purchase_orders', 'doc_shared_to_logistics_date'),
+    'commercial_docs_comment' => columnExists($conn, 'purchase_orders', 'commercial_docs_comment'),
+    'endorsed_copy_receiving_date' => columnExists($conn, 'purchase_orders', 'endorsed_copy_receiving_date'),
+    'endorsed_copy_sharing_date' => columnExists($conn, 'purchase_orders', 'endorsed_copy_sharing_date'),
+    'endorsed_docs_comment' => columnExists($conn, 'purchase_orders', 'endorsed_docs_comment'),
+    'doc_sent_to_cnf_date' => columnExists($conn, 'purchase_orders', 'doc_sent_to_cnf_date'),
+    'cnf_agent_name' => columnExists($conn, 'purchase_orders', 'cnf_agent_name'),
+    'cnf_advance_amount' => columnExists($conn, 'purchase_orders', 'cnf_advance_amount'),
+    'cnf_comment' => columnExists($conn, 'purchase_orders', 'cnf_comment'),
+    'container_landing_date' => columnExists($conn, 'purchase_orders', 'container_landing_date'),
+    'detention_charge_date' => columnExists($conn, 'purchase_orders', 'detention_charge_date'),
+    'port_demurrage_start_date' => columnExists($conn, 'purchase_orders', 'port_demurrage_start_date'),
+    'destuffing_date' => columnExists($conn, 'purchase_orders', 'destuffing_date'),
+    'port_demurrage_amount' => columnExists($conn, 'purchase_orders', 'port_demurrage_amount'),
+    'container_demurrage_amount' => columnExists($conn, 'purchase_orders', 'container_demurrage_amount'),
+    'depot_charge_amount' => columnExists($conn, 'purchase_orders', 'depot_charge_amount'),
+    'logistics_remarks' => columnExists($conn, 'purchase_orders', 'logistics_remarks'),
+    'bond_clearance_date' => columnExists($conn, 'purchase_orders', 'bond_clearance_date'),
+    'bond_clearance_remarks' => columnExists($conn, 'purchase_orders', 'bond_clearance_remarks'),
+    'btma_money_status' => columnExists($conn, 'purchase_orders', 'btma_money_status'),
+    'btma_finance_date' => columnExists($conn, 'purchase_orders', 'btma_finance_date'),
+    'btma_finance_remarks' => columnExists($conn, 'purchase_orders', 'btma_finance_remarks'),
+    'truck_load_date' => columnExists($conn, 'purchase_orders', 'truck_load_date'),
+    'transport_agency' => columnExists($conn, 'purchase_orders', 'transport_agency'),
+    'assessment_date' => columnExists($conn, 'purchase_orders', 'assessment_date'),
+    'delivery_date' => columnExists($conn, 'purchase_orders', 'delivery_date'),
+    'no_of_trucks' => columnExists($conn, 'purchase_orders', 'no_of_trucks'),
+    'truck_loading_comment' => columnExists($conn, 'purchase_orders', 'truck_loading_comment'),
+    'product_receiving_date' => columnExists($conn, 'purchase_orders', 'product_receiving_date'),
+    'store_name' => columnExists($conn, 'purchase_orders', 'store_name'),
+    'store_remarks' => columnExists($conn, 'purchase_orders', 'store_remarks'),
+    'receiving_status' => columnExists($conn, 'purchase_orders', 'receiving_status'),
+    'status' => columnExists($conn, 'purchase_orders', 'status'),
+    'updated_at' => columnExists($conn, 'purchase_orders', 'updated_at'),
+];
 
 // Backward-compatible schema sync for older installations.
 // This avoids prepare() failures when new shipment fields are not yet present.
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS shipment_number INT NULL AFTER po_id");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS copy_doc_from_supplier_date DATE NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS commercial_sharing_date DATE NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS dhl_number VARCHAR(100) NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS dhl_sharing_date DATE NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS ship_on_board_date DATE NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS shipment_mode VARCHAR(50) NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS bl_number VARCHAR(100) NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS truck_receipt_number VARCHAR(100) NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS airway_bill_number VARCHAR(100) NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS fcr_details TEXT NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS container_type VARCHAR(20) NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS coo_receiving_date DATE NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS phytosanitary_receiving_date DATE NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS invoice_amount DECIMAL(15,2) NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS shipment_comment TEXT NULL");
-$conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP");
-$conn->query("ALTER TABLE shipment_items ADD COLUMN IF NOT EXISTS shipment_id INT NULL AFTER po_id");
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS current_shipment_id INT NULL");
-$conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS shipment_count INT DEFAULT 0");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS shipment_number INT NULL AFTER po_id");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS copy_doc_from_supplier_date DATE NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS commercial_sharing_date DATE NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS dhl_number VARCHAR(100) NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS dhl_sharing_date DATE NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS ship_on_board_date DATE NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS shipment_mode VARCHAR(50) NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS bl_number VARCHAR(100) NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS truck_receipt_number VARCHAR(100) NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS airway_bill_number VARCHAR(100) NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS fcr_details TEXT NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS container_type VARCHAR(20) NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS coo_receiving_date DATE NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS phytosanitary_receiving_date DATE NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS invoice_amount DECIMAL(15,2) NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS shipment_comment TEXT NULL");
+// $conn->query("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP");
+// $conn->query("ALTER TABLE shipment_items ADD COLUMN IF NOT EXISTS shipment_id INT NULL AFTER po_id");
+// $conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS current_shipment_id INT NULL");
+// $conn->query("ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS shipment_count INT DEFAULT 0");
 
 // Re-check after schema sync
 $colCheck = $conn->query("SHOW COLUMNS FROM shipments LIKE 'shipment_number'");
@@ -46,6 +238,7 @@ $hasShipmentNumberColumn = ($colCheck && $colCheck->num_rows > 0);
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $edit_shipment_id = intval($_POST['shipment_id'] ?? 0);
 
     $copy_doc_from_supplier_date = !empty($_POST['copy_doc_from_supplier_date']) ? $_POST['copy_doc_from_supplier_date'] : null;
@@ -76,7 +269,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     if ($po_id > 0 && $docValid) {
         // Server-side lock check: prevent editing approved shipments
         if ($edit_shipment_id > 0) {
-            $lockChk = $conn->query("SELECT id FROM finance_shipment_amounts WHERE shipment_id = $edit_shipment_id AND amount IS NOT NULL AND amount > 0");
+            $lockChk = $hasFinanceShipmentAmountsTable
+                ? $conn->query("SELECT id FROM finance_shipment_amounts WHERE shipment_id = $edit_shipment_id AND amount IS NOT NULL AND amount > 0")
+                : false;
             if ($lockChk && $lockChk->num_rows > 0) {
                 $message = 'This shipment has been approved at Finance Amount and cannot be edited.';
                 $messageType = 'error';
@@ -85,26 +280,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
         }
         $savedShipmentId = $edit_shipment_id;
 
+        $newShipStep = ($action === 'submit') ? 'shipment_saved' : 'draft';
+        $shipmentData = [
+            'copy_doc_from_supplier_date' => [$copy_doc_from_supplier_date, 's'],
+            'commercial_sharing_date' => [$commercial_sharing_date, 's'],
+            'dhl_number' => [$dhl_number, 's'],
+            'dhl_sharing_date' => [$dhl_sharing_date, 's'],
+            'ship_on_board_date' => [$ship_on_board_date, 's'],
+            'shipment_mode' => [$shipment_mode, 's'],
+            'bl_number' => [$bl_number, 's'],
+            'truck_receipt_number' => [$truck_receipt_number, 's'],
+            'airway_bill_number' => [$airway_bill_number, 's'],
+            'fcr_details' => [$fcr_details, 's'],
+            'container_type' => [$container_type, 's'],
+            'coo_receiving_date' => [$coo_receiving_date, 's'],
+            'phytosanitary_receiving_date' => [$phytosanitary_receiving_date, 's'],
+            'invoice_amount' => [$invoice_amount, 'd'],
+            'shipment_comment' => [$shipment_comment, 's'],
+            'current_step' => [$newShipStep, 's'],
+        ];
+
         if ($edit_shipment_id > 0) {
-            // Update existing shipment
-            $stmt = $conn->prepare("UPDATE shipments SET
-                copy_doc_from_supplier_date = ?, commercial_sharing_date = ?, dhl_number = ?,
-                dhl_sharing_date = ?, ship_on_board_date = ?, shipment_mode = ?,
-                bl_number = ?, truck_receipt_number = ?, airway_bill_number = ?, fcr_details = ?, container_type = ?,
-                coo_receiving_date = ?, phytosanitary_receiving_date = ?, invoice_amount = ?,
-                shipment_comment = ?, current_step = 'shipment_saved', updated_at = NOW()
-                WHERE id = ? AND po_id = ?");
+            $setParts = [];
+            $types = '';
+            $params = [];
+            foreach ($shipmentData as $column => [$value, $type]) {
+                if (!empty($shipmentColumnMap[$column])) {
+                    $setParts[] = "$column = ?";
+                    $types .= $type;
+                    $params[] = $value;
+                }
+            }
+            if (!empty($shipmentColumnMap['updated_at'])) {
+                $setParts[] = "updated_at = NOW()";
+            }
+            $sql = "UPDATE shipments SET " . implode(', ', $setParts) . " WHERE id = ? AND po_id = ?";
+            $types .= "ii";
+            $params[] = $edit_shipment_id;
+            $params[] = $po_id;
+            $stmt = $conn->prepare($sql);
             if (!$stmt) {
                 $message = 'DB Error (update shipment): ' . $conn->error;
                 $messageType = 'error';
                 goto skip_save;
             }
-            $stmt->bind_param("sssssssssssssdsii",
-                $copy_doc_from_supplier_date, $commercial_sharing_date, $dhl_number,
-                $dhl_sharing_date, $ship_on_board_date, $shipment_mode,
-                $bl_number, $truck_receipt_number, $airway_bill_number, $fcr_details, $container_type,
-                $coo_receiving_date, $phytosanitary_receiving_date, $invoice_amount,
-                $shipment_comment, $edit_shipment_id, $po_id);
+            $stmt->bind_param($types, ...$params);
             if (!$stmt->execute()) {
                 $message = 'DB Error updating shipment: ' . $stmt->error;
                 $messageType = 'error';
@@ -122,43 +342,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
                     goto skip_save;
                 }
                 $nextNum = $numResult->fetch_assoc()['next_num'];
-
-                $stmt = $conn->prepare("INSERT INTO shipments (po_id, shipment_number,
-                    copy_doc_from_supplier_date, commercial_sharing_date, dhl_number,
-                    dhl_sharing_date, ship_on_board_date, shipment_mode,
-                    bl_number, truck_receipt_number, airway_bill_number, fcr_details, container_type,
-                    coo_receiving_date, phytosanitary_receiving_date, invoice_amount,
-                    shipment_comment, current_step) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'shipment_saved')");
-                if (!$stmt) {
-                    $message = 'DB Error (insert shipment with number): ' . $conn->error;
-                    $messageType = 'error';
-                    goto skip_save;
-                }
-                $stmt->bind_param("iisssssssssssssds",
-                    $po_id, $nextNum, $copy_doc_from_supplier_date, $commercial_sharing_date, $dhl_number,
-                    $dhl_sharing_date, $ship_on_board_date, $shipment_mode,
-                    $bl_number, $truck_receipt_number, $airway_bill_number, $fcr_details, $container_type,
-                    $coo_receiving_date, $phytosanitary_receiving_date, $invoice_amount,
-                    $shipment_comment);
-            } else {
-                $stmt = $conn->prepare("INSERT INTO shipments (
-                    po_id, copy_doc_from_supplier_date, commercial_sharing_date, dhl_number,
-                    dhl_sharing_date, ship_on_board_date, shipment_mode,
-                    bl_number, truck_receipt_number, airway_bill_number, fcr_details, container_type,
-                    coo_receiving_date, phytosanitary_receiving_date, invoice_amount,
-                    shipment_comment, current_step) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'shipment_saved')");
-                if (!$stmt) {
-                    $message = 'DB Error (insert shipment): ' . $conn->error;
-                    $messageType = 'error';
-                    goto skip_save;
-                }
-                $stmt->bind_param("isssssssssssssds",
-                    $po_id, $copy_doc_from_supplier_date, $commercial_sharing_date, $dhl_number,
-                    $dhl_sharing_date, $ship_on_board_date, $shipment_mode,
-                    $bl_number, $truck_receipt_number, $airway_bill_number, $fcr_details, $container_type,
-                    $coo_receiving_date, $phytosanitary_receiving_date, $invoice_amount,
-                    $shipment_comment);
             }
+            $insertCols = ['po_id'];
+            $insertTypes = 'i';
+            $insertParams = [$po_id];
+            if ($hasShipmentNumberColumn) {
+                $insertCols[] = 'shipment_number';
+                $insertTypes .= 'i';
+                $insertParams[] = $nextNum;
+            }
+            foreach ($shipmentData as $column => [$value, $type]) {
+                if (!empty($shipmentColumnMap[$column])) {
+                    $insertCols[] = $column;
+                    $insertTypes .= $type;
+                    $insertParams[] = $value;
+                }
+            }
+            $placeholders = implode(', ', array_fill(0, count($insertCols), '?'));
+            $stmt = $conn->prepare("INSERT INTO shipments (" . implode(', ', $insertCols) . ") VALUES ($placeholders)");
+            if (!$stmt) {
+                $message = 'DB Error (insert shipment): ' . $conn->error;
+                $messageType = 'error';
+                goto skip_save;
+            }
+            $stmt->bind_param($insertTypes, ...$insertParams);
             if (!$stmt->execute()) {
                 $message = 'DB Error saving shipment: ' . $stmt->error;
                 $messageType = 'error';
@@ -170,11 +377,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
         }
 
         // Save shipped quantities for this shipment
-        $conn->query("DELETE FROM shipment_items WHERE shipment_id = $savedShipmentId");
+        if ($hasShipmentItemsTable) {
+            $conn->query("DELETE FROM shipment_items WHERE shipment_id = $savedShipmentId");
+        }
 
         $bondWarnings = [];
         $rawMats = [];
-        $rmResult = $conn->query("SELECT id, description, remaining_balance, unit_name FROM raw_materials");
+        $rmResult = $hasRawMaterialsTable ? $conn->query("SELECT id, description, remaining_balance, unit_name FROM raw_materials") : false;
         if ($rmResult) { while ($rm = $rmResult->fetch_assoc()) { $rawMats[] = $rm; } }
 
         $poCheck = $conn->query("SELECT import_type FROM purchase_orders WHERE id = $po_id");
@@ -183,7 +392,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
 
         foreach ($shipped_items as $item_id => $qty) {
             $qty = floatval($qty);
-            if ($qty > 0) {
+            if ($qty > 0 && $hasShipmentItemsTable) {
                 $item_id = intval($item_id);
                 $siStmt = $conn->prepare("INSERT INTO shipment_items (po_id, shipment_id, po_item_id, shipped_qty) VALUES (?, ?, ?, ?)");
                 $siStmt->bind_param("iiid", $po_id, $savedShipmentId, $item_id, $qty);
@@ -192,22 +401,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
 
                 // Bond balance check for IM7
                 if ($isIM7) {
-                    $itemResult = $conn->query("SELECT item_name FROM po_items WHERE id = $item_id");
+                    $itemCols = "item_name, item_code";
+                    if ($hasPoItemsMatchedRmIdColumn) $itemCols .= ", matched_rm_id";
+                    if ($hasPoItemsHsCodeColumn) $itemCols .= ", hs_code";
+                    $itemResult = $conn->query("SELECT $itemCols FROM po_items WHERE id = $item_id");
                     if ($itemResult && $item = $itemResult->fetch_assoc()) {
-                        $itemNameLower = strtolower(trim($item['item_name']));
-                        foreach ($rawMats as $rm) {
-                            $rmNameLower = strtolower(trim($rm['description']));
-                            if (strpos($itemNameLower, $rmNameLower) !== false || strpos($rmNameLower, $itemNameLower) !== false) {
-                                if ($qty > $rm['remaining_balance']) {
-                                    $bondWarnings[] = [
-                                        'item' => $item['item_name'],
-                                        'shipped' => $qty,
-                                        'available' => $rm['remaining_balance'],
-                                        'shortage' => $qty - $rm['remaining_balance']
-                                    ];
-                                }
-                                break;
-                            }
+                        if (empty($item['hs_code']) && !empty($item['item_code']) && isset($_masterItemsMap[$item['item_code']])) {
+                            $item['hs_code'] = $_masterItemsMap[$item['item_code']];
+                        }
+                        $matched = resolveMatchedRM($item, $rawMats, $_rmHsCodeMap);
+                        if ($matched && $qty > $matched['remaining_balance']) {
+                            $bondWarnings[] = [
+                                'item' => $item['item_name'],
+                                'shipped' => $qty,
+                                'available' => $matched['remaining_balance'],
+                                'shortage' => $qty - $matched['remaining_balance']
+                            ];
                         }
                     }
                 }
@@ -227,32 +436,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
             $latestId = $latest['id'];
 
             // Build sync-back SQL: always sync shipment data + reset downstream fields for new shipments
-            $syncSql = "UPDATE purchase_orders SET
-                copy_doc_from_supplier_date = ?, commercial_sharing_date = ?, dhl_number = ?,
-                dhl_sharing_date = ?, ship_on_board_date = ?, shipment_mode = ?,
-                bl_number = ?, truck_receipt_number = ?, airway_bill_number = ?, fcr_details = ?, container_type = ?,
-                coo_receiving_date = ?, phytosanitary_receiving_date = ?, invoice_amount = ?,
-                shipment_comment = ?, current_shipment_id = ?, shipment_count = ?,
-                status = 'shipment_processed', updated_at = NOW()";
+            $syncSetParts = [];
+            $syncTypes = '';
+            $syncParams = [];
+            $syncFields = [
+                'copy_doc_from_supplier_date' => [$latest['copy_doc_from_supplier_date'] ?? null, 's'],
+                'commercial_sharing_date' => [$latest['commercial_sharing_date'] ?? null, 's'],
+                'dhl_number' => [$latest['dhl_number'] ?? '', 's'],
+                'dhl_sharing_date' => [$latest['dhl_sharing_date'] ?? null, 's'],
+                'ship_on_board_date' => [$latest['ship_on_board_date'] ?? null, 's'],
+                'shipment_mode' => [$latest['shipment_mode'] ?? '', 's'],
+                'bl_number' => [$latest['bl_number'] ?? '', 's'],
+                'truck_receipt_number' => [$latest['truck_receipt_number'] ?? '', 's'],
+                'airway_bill_number' => [$latest['airway_bill_number'] ?? '', 's'],
+                'fcr_details' => [$latest['fcr_details'] ?? '', 's'],
+                'container_type' => [$latest['container_type'] ?? '', 's'],
+                'coo_receiving_date' => [$latest['coo_receiving_date'] ?? null, 's'],
+                'phytosanitary_receiving_date' => [$latest['phytosanitary_receiving_date'] ?? null, 's'],
+                'invoice_amount' => [$latest['invoice_amount'] ?? null, 'd'],
+                'shipment_comment' => [$latest['shipment_comment'] ?? '', 's'],
+                'current_shipment_id' => [$latestId, 'i'],
+                'shipment_count' => [$shipCount, 'i'],
+            ];
+            foreach ($syncFields as $column => [$value, $type]) {
+                if (!empty($poColumnMap[$column])) {
+                    $syncSetParts[] = "$column = ?";
+                    $syncTypes .= $type;
+                    $syncParams[] = $value;
+                }
+            }
+            if (!empty($poColumnMap['updated_at'])) {
+                $syncSetParts[] = "updated_at = NOW()";
+            }
+            if ($action === 'submit' && !empty($poColumnMap['status'])) {
+                $syncSetParts[] = "status = 'shipment_processed'";
+            }
 
             // For NEW shipments (not edits), reset all downstream workflow fields (steps 10-16)
             if ($edit_shipment_id == 0 && $shipCount > 1) {
-                $syncSql .= ",
-                    original_doc_receiving_date = NULL, original_doc_collection_date = NULL,
-                    doc_shared_to_logistics_date = NULL, commercial_docs_comment = NULL,
-                    endorsed_copy_receiving_date = NULL, endorsed_copy_sharing_date = NULL, endorsed_docs_comment = NULL,
-                    doc_sent_to_cnf_date = NULL, cnf_agent_name = NULL, cnf_advance_amount = NULL, cnf_comment = NULL,
-                    container_landing_date = NULL, detention_charge_date = NULL, port_demurrage_start_date = NULL,
-                    destuffing_date = NULL, port_demurrage_amount = NULL, container_demurrage_amount = NULL,
-                    depot_charge_amount = NULL, logistics_remarks = NULL,
-                    bond_clearance_date = NULL, bond_clearance_remarks = NULL,
-                    btma_money_status = NULL, btma_finance_date = NULL, btma_finance_remarks = NULL,
-                    truck_load_date = NULL, transport_agency = NULL, assessment_date = NULL,
-                    delivery_date = NULL, no_of_trucks = NULL, truck_loading_comment = NULL,
-                    product_receiving_date = NULL, store_name = NULL, store_remarks = NULL, receiving_status = NULL";
+                $resetColumns = [
+                    'original_doc_receiving_date', 'original_doc_collection_date', 'doc_shared_to_logistics_date',
+                    'commercial_docs_comment', 'endorsed_copy_receiving_date', 'endorsed_copy_sharing_date',
+                    'endorsed_docs_comment', 'doc_sent_to_cnf_date', 'cnf_agent_name', 'cnf_advance_amount',
+                    'cnf_comment', 'container_landing_date', 'detention_charge_date', 'port_demurrage_start_date',
+                    'destuffing_date', 'port_demurrage_amount', 'container_demurrage_amount', 'depot_charge_amount',
+                    'logistics_remarks', 'bond_clearance_date', 'bond_clearance_remarks', 'btma_money_status',
+                    'btma_finance_date', 'btma_finance_remarks', 'truck_load_date', 'transport_agency',
+                    'assessment_date', 'delivery_date', 'no_of_trucks', 'truck_loading_comment',
+                    'product_receiving_date', 'store_name', 'store_remarks', 'receiving_status'
+                ];
+                foreach ($resetColumns as $column) {
+                    if (!empty($poColumnMap[$column])) {
+                        $syncSetParts[] = "$column = NULL";
+                    }
+                }
             }
 
-            $syncSql .= " WHERE id = ?";
+            $syncSql = "UPDATE purchase_orders SET " . implode(', ', $syncSetParts) . " WHERE id = ?";
+            $syncTypes .= "i";
+            $syncParams[] = $po_id;
             $syncStmt = $conn->prepare($syncSql);
             if (!$syncStmt) {
                 $message = 'Shipment saved but sync-back failed: ' . $conn->error;
@@ -260,18 +502,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
                 $postSavedShipmentId = $savedShipmentId;
                 goto skip_save;
             }
-            $syncStmt->bind_param("sssssssssssssdsiii",
-                $latest['copy_doc_from_supplier_date'], $latest['commercial_sharing_date'], $latest['dhl_number'],
-                $latest['dhl_sharing_date'], $latest['ship_on_board_date'], $latest['shipment_mode'],
-                $latest['bl_number'], $latest['truck_receipt_number'], $latest['airway_bill_number'],
-                $latest['fcr_details'], $latest['container_type'],
-                $latest['coo_receiving_date'], $latest['phytosanitary_receiving_date'], $latest['invoice_amount'],
-                $latest['shipment_comment'], $latestId, $shipCount, $po_id);
+            $syncStmt->bind_param($syncTypes, ...$syncParams);
             $syncStmt->execute();
             $syncStmt->close();
 
             // Also clear received_items for this PO so step 16 shows it as pending again
-            if ($edit_shipment_id == 0 && $shipCount > 1) {
+            if ($edit_shipment_id == 0 && $shipCount > 1 && $hasReceivedItemsTable) {
                 $conn->query("DELETE FROM received_items WHERE po_id = $po_id");
             }
         }
@@ -327,7 +563,7 @@ if ($selectedPoId > 0) {
 
     // Fetch all shipments for this PO
     $listOrderBy = $hasShipmentNumberColumn ? "shipment_number ASC" : "id ASC";
-    $shipmentsResult = $conn->query("SELECT * FROM shipments WHERE po_id = $selectedPoId ORDER BY $listOrderBy");
+    $shipmentsResult = $hasShipmentsTable ? $conn->query("SELECT * FROM shipments WHERE po_id = $selectedPoId ORDER BY $listOrderBy") : false;
     if ($shipmentsResult) { while ($s = $shipmentsResult->fetch_assoc()) { $shipments[] = $s; } }
 
     // Determine which shipment to show
@@ -361,20 +597,22 @@ if ($selectedPoId > 0) {
 
     // Calculate shipped qty per item from OTHER shipments (for remaining qty)
     $otherShippedByItem = [];
-    $otherQuery = "SELECT po_item_id, SUM(shipped_qty) as total_shipped FROM shipment_items WHERE po_id = $selectedPoId";
-    if ($selectedShipmentId > 0 && !$isNewShipment) {
-        $otherQuery .= " AND shipment_id != $selectedShipmentId";
-    }
-    $otherQuery .= " GROUP BY po_item_id";
-    $otherResult = $conn->query($otherQuery);
-    if ($otherResult) {
-        while ($row = $otherResult->fetch_assoc()) {
-            $otherShippedByItem[$row['po_item_id']] = floatval($row['total_shipped']);
+    if ($hasShipmentItemsTable) {
+        $otherQuery = "SELECT po_item_id, SUM(shipped_qty) as total_shipped FROM shipment_items WHERE po_id = $selectedPoId";
+        if ($selectedShipmentId > 0 && !$isNewShipment) {
+            $otherQuery .= " AND shipment_id != $selectedShipmentId";
+        }
+        $otherQuery .= " GROUP BY po_item_id";
+        $otherResult = $conn->query($otherQuery);
+        if ($otherResult) {
+            while ($row = $otherResult->fetch_assoc()) {
+                $otherShippedByItem[$row['po_item_id']] = floatval($row['total_shipped']);
+            }
         }
     }
 
     // Get shipped items for current shipment (for pre-filling)
-    if ($selectedShipmentId > 0 && !$isNewShipment) {
+    if ($selectedShipmentId > 0 && !$isNewShipment && $hasShipmentItemsTable) {
         $csResult = $conn->query("SELECT po_item_id, shipped_qty FROM shipment_items WHERE shipment_id = $selectedShipmentId");
         if ($csResult) {
             while ($row = $csResult->fetch_assoc()) {
@@ -385,10 +623,12 @@ if ($selectedPoId > 0) {
 
     // Check if any items have remaining qty (for "+ New Shipment" button)
     $allShippedByItem = [];
-    $allShippedResult = $conn->query("SELECT po_item_id, SUM(shipped_qty) as total_shipped FROM shipment_items WHERE po_id = $selectedPoId GROUP BY po_item_id");
-    if ($allShippedResult) {
-        while ($row = $allShippedResult->fetch_assoc()) {
-            $allShippedByItem[$row['po_item_id']] = floatval($row['total_shipped']);
+    if ($hasShipmentItemsTable) {
+        $allShippedResult = $conn->query("SELECT po_item_id, SUM(shipped_qty) as total_shipped FROM shipment_items WHERE po_id = $selectedPoId GROUP BY po_item_id");
+        if ($allShippedResult) {
+            while ($row = $allShippedResult->fetch_assoc()) {
+                $allShippedByItem[$row['po_item_id']] = floatval($row['total_shipped']);
+            }
         }
     }
     foreach ($poItems as $item) {
@@ -403,7 +643,9 @@ if ($selectedPoId > 0) {
 // Check if selected shipment is locked (approved at step 9.5)
 $shipmentLocked = false;
 if ($selectedShipmentId > 0 && !$isNewShipment) {
-    $lockCheck = $conn->query("SELECT id FROM finance_shipment_amounts WHERE shipment_id = $selectedShipmentId AND amount IS NOT NULL AND amount > 0");
+    $lockCheck = $hasFinanceShipmentAmountsTable
+        ? $conn->query("SELECT id FROM finance_shipment_amounts WHERE shipment_id = $selectedShipmentId AND amount IS NOT NULL AND amount > 0")
+        : false;
     if ($lockCheck && $lockCheck->num_rows > 0) {
         $shipmentLocked = true;
     }
@@ -730,7 +972,7 @@ $conn->close();
                                     </td>
                                     <td>
                                         <input type="number" name="shipped_qty[<?php echo $item['id']; ?>]"
-                                               value="<?php echo $currentQty; ?>"
+                                               value="<?php echo $currentQty !== '' ? $currentQty : ($remainingQty > 0 ? $remainingQty : ''); ?>"
                                                step="0.01" min="0" max="<?php echo $remainingQty; ?>" <?php echo $dis; ?>>
                                     </td>
                                 </tr>
@@ -749,7 +991,9 @@ $conn->close();
 
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
                             <?php if (!$shipmentLocked): ?>
-                            <button type="submit" name="save_data" class="btn btn-success">Save Shipment</button>
+                            <input type="hidden" name="save_data" value="1">
+                            <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                            <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                             <?php endif; ?>
                             <?php
                             $hasDoc = $selectedShipment && (

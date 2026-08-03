@@ -75,16 +75,19 @@ $roleAccess = [
         'admin-user-access.php',
         'upload.php',
         'local-purchase-chalan.php',
-        'local-purchase-bond.php'
+        'local-purchase-bond.php',
+        'master_data/items.php',
+        'hs-codes.php'
     ],
     2 => [ // Purchase Department
-        '01-requisition.php',
         '02-purchase-pi-po.php',
         '04-purchase-buyer-feedback.php',
         '08-purchase-lc-to-supplier.php',
         'local-purchase-chalan.php',
         'dashboard.php',
-        'master_data/index.php'
+        'master_data/index.php',
+        'master_data/items.php',
+        'hs-codes.php'
     ],
     3 => [ // Commercial Department
         '03-commercial-bank-submission.php',
@@ -96,7 +99,8 @@ $roleAccess = [
         '10-commercial-docs.php',
         '10-commercial-endorsed-docs.php',
         'dashboard.php',
-        'master_data/index.php'
+        'master_data/index.php',
+        'hs-codes.php'
     ],
     4 => [ // Finance Department
         '04-finance-clearing.php',
@@ -105,7 +109,8 @@ $roleAccess = [
         '09-logistics-bond-finance.php',
         '15-finance-btma.php',
         'dashboard.php',
-        'master_data/index.php'
+        'master_data/index.php',
+        'hs-codes.php'
     ],
     5 => [ // Logistics Department
         '08-logistics-cnf.php',
@@ -114,13 +119,16 @@ $roleAccess = [
         '12-logistics-coordination.php',
         '13-logistics-truck-loading.php',
         'dashboard.php',
-        'master_data/index.php'
+        'master_data/index.php',
+        'hs-codes.php'
     ],
     6 => [ // Store/Warehouse
+        '01-requisition.php',
         '10-store-receiving.php',
         '16-store-receiving.php',
         'dashboard.php',
-        'master_data/index.php'
+        'master_data/index.php',
+        'hs-codes.php'
     ],
     7 => [ // Bond Department
         '14-bond-department.php',
@@ -129,7 +137,9 @@ $roleAccess = [
         'bond_master.php',
         'upload.php',
         'dashboard.php',
-        'master_data/index.php'
+        'master_data/index.php',
+        'master_data/items.php',
+        'hs-codes.php'
     ]
 ];
 

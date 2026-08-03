@@ -11,22 +11,119 @@ $user = getCurrentUser();
 $message = '';
 $messageType = '';
 
-// Helper: find matching raw material for an item (by HS code then name)
-function findMatchingRM($item, $rawMats) {
-    $itemCode = trim($item['item_code'] ?? '');
-    $itemName = strtolower(trim($item['item_name'] ?? ''));
-    $itemCodeNorm = str_replace(['.', ' '], '', $itemCode);
+function tableExists($conn, $table) {
+    $table = $conn->real_escape_string($table);
+    $res = $conn->query("SHOW TABLES LIKE '$table'");
+    return $res && $res->num_rows > 0;
+}
 
-    // Try HS code matching first
+function columnExists($conn, $table, $column) {
+    $table = $conn->real_escape_string($table);
+    $column = $conn->real_escape_string($column);
+    $res = $conn->query("SHOW COLUMNS FROM `$table` LIKE '$column'");
+    return $res && $res->num_rows > 0;
+}
+
+function ensureLocalPurchaseBondSchema($conn) {
+    $conn->query("CREATE TABLE IF NOT EXISTS vat_chalans (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        chalan_no VARCHAR(100) NOT NULL,
+        chalan_date DATE NOT NULL,
+        supplier_name VARCHAR(255) NULL,
+        remarks TEXT NULL,
+        status VARCHAR(30) DEFAULT 'pending',
+        created_by INT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_status (status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    $conn->query("CREATE TABLE IF NOT EXISTS vat_chalan_items (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        chalan_id INT NOT NULL,
+        item_name VARCHAR(255) NOT NULL,
+        item_qty DECIMAL(15,2) NOT NULL DEFAULT 0,
+        item_hs_code VARCHAR(50) NULL,
+        bond_status VARCHAR(30) DEFAULT 'pending',
+        bond_remarks TEXT NULL,
+        bond_processed_at DATETIME NULL,
+        bond_processed_by INT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_chalan_id (chalan_id),
+        INDEX idx_bond_status (bond_status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    $neededColumns = [
+        'matched_rm_id' => "ALTER TABLE vat_chalan_items ADD COLUMN matched_rm_id INT NULL AFTER item_hs_code",
+        'bond_status' => "ALTER TABLE vat_chalan_items ADD COLUMN bond_status VARCHAR(30) DEFAULT 'pending'",
+        'bond_remarks' => "ALTER TABLE vat_chalan_items ADD COLUMN bond_remarks TEXT NULL",
+        'bond_processed_at' => "ALTER TABLE vat_chalan_items ADD COLUMN bond_processed_at DATETIME NULL",
+        'bond_processed_by' => "ALTER TABLE vat_chalan_items ADD COLUMN bond_processed_by INT NULL",
+    ];
+
+    foreach ($neededColumns as $column => $sql) {
+        if (!columnExists($conn, 'vat_chalan_items', $column)) {
+            $conn->query($sql);
+        }
+    }
+}
+
+ensureLocalPurchaseBondSchema($conn);
+$hasMaterialHsCodes = tableExists($conn, 'material_hs_codes');
+$hasMasterItems = tableExists($conn, 'master_items');
+$hasMatchedRmId = columnExists($conn, 'vat_chalan_items', 'matched_rm_id');
+
+function splitHsCodes($value) {
+    $value = trim((string)$value);
+    if ($value === '') return [];
+
+    $parts = preg_split('/\s*(?:,|&|;|\r\n|\r|\n)\s*/', $value);
+    $codes = [];
+    foreach ($parts as $part) {
+        $norm = preg_replace('/[^0-9]/', '', $part);
+        if ($norm !== '') $codes[] = $norm;
+    }
+
+    return array_values(array_unique($codes));
+}
+
+function hsCodesMatch($itemCode, $bondCode) {
+    if ($itemCode === '' || $bondCode === '') return false;
+    if ($itemCode === $bondCode) return true;
+    if (strlen($bondCode) >= 4 && strpos($itemCode, $bondCode) === 0) return true;
+    if (strlen($itemCode) >= 4 && strpos($bondCode, $itemCode) === 0) return true;
+    return strlen($itemCode) >= 4 && strlen($bondCode) >= 4 && substr($itemCode, 0, 4) === substr($bondCode, 0, 4);
+}
+
+function getRawMaterialById($rawMats, $rmId) {
+    $targetId = intval($rmId);
+    if ($targetId <= 0) return null;
     foreach ($rawMats as $rm) {
-        $hsCode = trim($rm['hs_code'] ?? '');
-        $hsCodeNorm = str_replace(['.', ' '], '', $hsCode);
+        if (intval($rm['id'] ?? 0) === $targetId) {
+            return $rm;
+        }
+    }
+    return null;
+}
 
-        if ($itemCodeNorm !== '' && $hsCodeNorm !== '') {
-            if ($itemCodeNorm === $hsCodeNorm) return $rm;
-            if (strlen($hsCodeNorm) >= 4 && strpos($itemCodeNorm, $hsCodeNorm) === 0) return $rm;
-            if (strlen($itemCodeNorm) >= 4 && strpos($hsCodeNorm, $itemCodeNorm) === 0) return $rm;
-            if (strlen($itemCodeNorm) >= 4 && strlen($hsCodeNorm) >= 4 && substr($itemCodeNorm, 0, 4) === substr($hsCodeNorm, 0, 4)) return $rm;
+// Helper: find matching raw material for an item
+// $rmHsCodeMap: array of rm_id => [hs_code1, hs_code2, ...] from material_hs_codes
+function findMatchingRM($item, $rawMats, $rmHsCodeMap = []) {
+    $itemHsCode = trim($item['hs_code'] ?? $item['item_code'] ?? '');
+    $itemName = strtolower(trim($item['item_name'] ?? ''));
+    $itemHsCodes = splitHsCodes($itemHsCode);
+
+    // Try HS code matching against each raw material group's HS codes
+    if (!empty($itemHsCodes)) {
+        foreach ($rawMats as $rm) {
+            $hsCodes = $rmHsCodeMap[$rm['id']] ?? [];
+            foreach ($hsCodes as $hsCode) {
+                foreach (splitHsCodes($hsCode) as $bondHsNorm) {
+                    foreach ($itemHsCodes as $itemHsNorm) {
+                        if (hsCodesMatch($itemHsNorm, $bondHsNorm)) return $rm;
+                    }
+                }
+            }
         }
     }
 
@@ -39,6 +136,29 @@ function findMatchingRM($item, $rawMats) {
     }
 
     return null;
+}
+
+function resolveMatchedRM($item, $rawMats, $rmHsCodeMap = []) {
+    $manualMatch = getRawMaterialById($rawMats, $item['matched_rm_id'] ?? 0);
+    if ($manualMatch) {
+        return $manualMatch;
+    }
+
+    return findMatchingRM($item, $rawMats, $rmHsCodeMap);
+}
+
+// Build HS code map from material_hs_codes
+$_rmHsCodeMap = [];
+if ($hasMaterialHsCodes) {
+    $_hsRes = $conn->query("SELECT material_id, hs_code FROM material_hs_codes");
+    if ($_hsRes) { while ($_r = $_hsRes->fetch_assoc()) { $_rmHsCodeMap[intval($_r['material_id'])][] = $_r['hs_code']; } }
+}
+
+// Build master items map: item_code => hs_code
+$_masterItemsMap = [];
+if ($hasMasterItems) {
+    $_miRes = $conn->query("SELECT item_code, hs_code FROM master_items WHERE hs_code IS NOT NULL AND hs_code != ''");
+    if ($_miRes) { while ($_r = $_miRes->fetch_assoc()) { $_masterItemsMap[$_r['item_code']] = $_r['hs_code']; } }
 }
 
 // Helper: update parent chalan status
@@ -62,7 +182,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_rm_match'])) {
     $item_id = intval($_POST['item_id'] ?? 0);
     $rm_id = intval($_POST['rm_id'] ?? 0);
     $chalan_id = intval($_POST['chalan_id'] ?? 0);
-    if ($item_id > 0 && $rm_id > 0) {
+    if ($item_id > 0 && $rm_id > 0 && $hasMatchedRmId) {
         $stmt = $conn->prepare("UPDATE vat_chalan_items SET matched_rm_id = ? WHERE id = ? AND bond_status = 'pending'");
         $stmt->bind_param("ii", $rm_id, $item_id);
         $stmt->execute();
@@ -85,26 +205,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_item'])) {
     if ($itemRow) {
         // Load raw materials
         $rmAll = [];
-        $rmResult = $conn->query("SELECT id, hs_code, description, remaining_balance FROM raw_materials");
+        $rmResult = $conn->query("SELECT id, description, remaining_balance FROM raw_materials");
         if ($rmResult) { while ($rm = $rmResult->fetch_assoc()) { $rmAll[] = $rm; } }
 
         // Find match: manual match first, then auto-match
-        $matched = null;
-        if (!empty($itemRow['matched_rm_id'])) {
-            foreach ($rmAll as $rm) {
-                if ($rm['id'] == $itemRow['matched_rm_id']) { $matched = $rm; break; }
-            }
+        global $_rmHsCodeMap, $_masterItemsMap;
+        $fakeItem = [
+            'matched_rm_id' => $itemRow['matched_rm_id'] ?? null,
+            'item_code' => $itemRow['item_hs_code'] ?? '',
+            'item_name' => $itemRow['item_name'] ?? '',
+            'hs_code' => $itemRow['item_hs_code'] ?? '',
+        ];
+        $itemCode = trim($fakeItem['item_code']);
+        if (empty($fakeItem['hs_code']) && !empty($_masterItemsMap[$itemCode])) {
+            $fakeItem['hs_code'] = $_masterItemsMap[$itemCode];
         }
-        if (!$matched) {
-            $fakeItem = ['item_code' => $itemRow['item_hs_code'] ?? '', 'item_name' => $itemRow['item_name'] ?? ''];
-            $matched = findMatchingRM($fakeItem, $rmAll);
-        }
+        $matched = resolveMatchedRM($fakeItem, $rmAll, $_rmHsCodeMap);
 
         $rmId = $matched ? $matched['id'] : null;
         $userId = intval($_SESSION['user_id']);
 
-        $stmt = $conn->prepare("UPDATE vat_chalan_items SET bond_status = 'approved', bond_remarks = ?, matched_rm_id = ?, bond_processed_at = NOW(), bond_processed_by = ? WHERE id = ? AND bond_status = 'pending'");
-        $stmt->bind_param("siii", $bond_remarks, $rmId, $userId, $item_id);
+        if ($hasMatchedRmId) {
+            $stmt = $conn->prepare("UPDATE vat_chalan_items SET bond_status = 'approved', bond_remarks = ?, matched_rm_id = ?, bond_processed_at = NOW(), bond_processed_by = ? WHERE id = ? AND bond_status = 'pending'");
+            $stmt->bind_param("siii", $bond_remarks, $rmId, $userId, $item_id);
+        } else {
+            $stmt = $conn->prepare("UPDATE vat_chalan_items SET bond_status = 'approved', bond_remarks = ?, bond_processed_at = NOW(), bond_processed_by = ? WHERE id = ? AND bond_status = 'pending'");
+            $stmt->bind_param("sii", $bond_remarks, $userId, $item_id);
+        }
         $stmt->execute();
 
         if ($stmt->affected_rows > 0 && $matched) {
@@ -162,7 +289,7 @@ if ($selectedChalanId > 0) {
 
 // Load raw materials for matching display
 $rmAll = [];
-$rmResult = $conn->query("SELECT id, hs_code, description, remaining_balance, unit_name FROM raw_materials");
+$rmResult = $conn->query("SELECT id, description, remaining_balance, unit_name FROM raw_materials");
 if ($rmResult) { while ($rm = $rmResult->fetch_assoc()) { $rmAll[] = $rm; } }
 
 // Get pending chalans for left panel
@@ -305,14 +432,19 @@ $conn->close();
                             <?php foreach ($chalanItems as $i => $ci):
                                 // Auto-match for display
                                 $autoMatch = null;
-                                if (!empty($ci['matched_rm_id'])) {
+                                if ($hasMatchedRmId && !empty($ci['matched_rm_id'])) {
                                     foreach ($rmAll as $rm) {
                                         if ($rm['id'] == $ci['matched_rm_id']) { $autoMatch = $rm; break; }
                                     }
                                 }
                                 if (!$autoMatch && $ci['bond_status'] === 'pending') {
                                     $fakeItem = ['item_code' => $ci['item_hs_code'] ?? '', 'item_name' => $ci['item_name'] ?? ''];
-                                    $autoMatch = findMatchingRM($fakeItem, $rmAll);
+                                    // Enrich with HS code from master_items
+                                    $itemCode = trim($fakeItem['item_code']);
+                                    if (!empty($_masterItemsMap[$itemCode])) {
+                                        $fakeItem['hs_code'] = $_masterItemsMap[$itemCode];
+                                    }
+                                    $autoMatch = findMatchingRM($fakeItem, $rmAll, $_rmHsCodeMap);
                                 }
                             ?>
                             <tr>
@@ -335,6 +467,7 @@ $conn->close();
                                         </div>
                                     <?php elseif ($ci['bond_status'] === 'pending'): ?>
                                         <div class="rm-warning">No auto-match found</div>
+                                        <?php if ($hasMatchedRmId): ?>
                                         <!-- Manual RM linking -->
                                         <form method="POST" style="margin-top: 5px;">
                                             <input type="hidden" name="chalan_id" value="<?php echo $selectedChalanId; ?>">
@@ -347,6 +480,7 @@ $conn->close();
                                             </select>
                                             <button type="submit" name="save_rm_match" class="btn btn-link-rm btn-sm">Link</button>
                                         </form>
+                                        <?php endif; ?>
                                     <?php else: ?>
                                         <span style="color: #7f8c8d;">-</span>
                                     <?php endif; ?>

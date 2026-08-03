@@ -18,23 +18,50 @@ function columnExists($conn, $table, $column) {
 }
 
 $hasLcComment = columnExists($conn, 'purchase_orders', 'transmitted_lc_comment');
+$hasSendbackComment = columnExists($conn, 'purchase_orders', 'lc_sendback_comment');
+
+// Handle send back to Step 6
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['send_back'])) {
+    $po_id = intval($_POST['po_id'] ?? 0);
+    $sendback_comment = trim($_POST['sendback_comment'] ?? '');
+    if ($po_id > 0) {
+        $comment_sql = $hasSendbackComment ? ", lc_sendback_comment = ?" : "";
+        $sql = "UPDATE purchase_orders SET money_available = 'not_available', clearing_date = NULL, status = 'returned_from_lc', updated_at = NOW()$comment_sql WHERE id = ?";
+        if ($hasSendbackComment) {
+            $stmt = $conn->prepare($sql);
+            $stmt->bind_param("si", $sendback_comment, $po_id);
+        } else {
+            $stmt = $conn->prepare($sql);
+            $stmt->bind_param("i", $po_id);
+        }
+        if ($stmt && $stmt->execute()) {
+            header("Location: 06-finance-clearing.php?po_id=$po_id");
+            exit();
+        } else {
+            $message = 'Error sending back: ' . ($stmt ? $stmt->error : $conn->error);
+            $messageType = 'error';
+        }
+        if ($stmt) $stmt->close();
+    }
+}
 
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $transmitted_lc_date = !empty($_POST['transmitted_lc_date']) ? $_POST['transmitted_lc_date'] : null;
     $lc_number = trim($_POST['lc_number'] ?? '');
     $lc_opening_date = !empty($_POST['lc_opening_date']) ? $_POST['lc_opening_date'] : null;
     $transmitted_lc_comment = trim($_POST['transmitted_lc_comment'] ?? '');
-    
+
     if ($po_id > 0) {
         if ($hasLcComment) {
-            $stmt = $conn->prepare("UPDATE purchase_orders SET transmitted_lc_date = ?, lc_number = ?, lc_opening_date = ?, transmitted_lc_comment = ?, status = 'lc_transmitted', updated_at = NOW() WHERE id = ?");
+            $stmt = $conn->prepare("UPDATE purchase_orders SET transmitted_lc_date = ?, lc_number = ?, lc_opening_date = ?, transmitted_lc_comment = ?, updated_at = NOW() WHERE id = ?");
             if ($stmt) {
                 $stmt->bind_param("ssssi", $transmitted_lc_date, $lc_number, $lc_opening_date, $transmitted_lc_comment, $po_id);
             }
         } else {
-            $stmt = $conn->prepare("UPDATE purchase_orders SET transmitted_lc_date = ?, lc_number = ?, lc_opening_date = ?, status = 'lc_transmitted', updated_at = NOW() WHERE id = ?");
+            $stmt = $conn->prepare("UPDATE purchase_orders SET transmitted_lc_date = ?, lc_number = ?, lc_opening_date = ?, updated_at = NOW() WHERE id = ?");
             if ($stmt) {
                 $stmt->bind_param("sssi", $transmitted_lc_date, $lc_number, $lc_opening_date, $po_id);
             }
@@ -42,6 +69,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
         if ($stmt && $stmt->execute()) {
             $message = 'LC details saved!';
             $messageType = 'success';
+            if ($action === 'submit') {
+                $conn->query("UPDATE purchase_orders SET status='lc_transmitted', updated_at=NOW() WHERE id=$po_id");
+            }
         } else {
             $message = 'Error: ' . ($stmt ? $stmt->error : $conn->error);
             $messageType = 'error';
@@ -124,7 +154,7 @@ $conn->close();
                     <p><strong>Req:</strong> <?php echo htmlspecialchars($po['req_no']); ?></p>
                     <p><strong>Cleared:</strong> <?php echo $po['clearing_date'] ? date('d-m-Y', strtotime($po['clearing_date'])) : 'N/A'; ?></p>
                     <p><strong>Money:</strong> <?php echo ucfirst($po['money_available'] ?? 'N/A'); ?></p>
-                    <p><strong>Amount:</strong> ৳<?php echo number_format($po['total_amount'] ?? 0, 2); ?></p>
+                    <p><strong>Amount:</strong> <?php echo formatCurrency($po['total_amount'] ?? 0, $po['currency'] ?? 'BDT'); ?></p>
                 </div>
                 <?php endforeach; ?>
                 <?php if (empty($pendingPOs)): ?><p style="color: #7f8c8d;">No POs ready for this step.</p><?php endif; ?>
@@ -151,6 +181,9 @@ $conn->close();
                         <div class="detail-item"><label>Clearing Date</label><span><?php echo $selectedPO['clearing_date'] ? date('d-m-Y', strtotime($selectedPO['clearing_date'])) : 'N/A'; ?></span></div>
                         <div class="detail-item"><label>Money Available</label><span style="color: <?php echo ($selectedPO['money_available'] ?? '') == 'available' ? '#27ae60' : '#e74c3c'; ?>;"><?php echo ucfirst($selectedPO['money_available'] ?? 'N/A'); ?></span></div>
                         <div class="detail-item"><label>PI Number</label><span><?php echo htmlspecialchars($selectedPO['pi_number'] ?? 'N/A'); ?></span></div>
+                        <?php if (!empty($selectedPO['lc_amount']) && floatval($selectedPO['lc_amount']) > 0): ?>
+                        <div class="detail-item"><label>LC Amount</label><span style="color: #27ae60; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedPO['lc_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
                     </div>
 
                     <?php if (($selectedPO['money_available'] ?? '') === 'available'): ?>
@@ -179,12 +212,19 @@ $conn->close();
                                 <label>Comment</label>
                                 <textarea name="transmitted_lc_comment" rows="3" placeholder="Any comments..."><?php echo htmlspecialchars($selectedPO['transmitted_lc_comment'] ?? ''); ?></textarea>
                             </div>
-                            <div style="display: flex; gap: 15px;">
-                                <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
+                            <div style="display: flex; gap: 15px; flex-wrap: wrap;">
+                                <input type="hidden" name="save_data" value="1">
+                                <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                                <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                                 <?php if ($selectedPO['lc_number']): ?>
                                 <a href="08-purchase-lc-to-supplier.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary">Next: LC to Supplier →</a>
                                 <?php endif; ?>
                             </div>
+                        </form>
+                        <form method="POST" style="margin-top:12px; display:flex; gap:10px; align-items:flex-start; flex-wrap:wrap;">
+                            <input type="hidden" name="po_id" value="<?php echo $selectedPoId; ?>">
+                            <textarea name="sendback_comment" rows="1" placeholder="Reason for sending back..." style="flex:1; min-width:200px; padding:10px; border:1px solid #e74c3c; border-radius:5px; resize:vertical;"></textarea>
+                            <button type="submit" name="send_back" value="1" class="btn" style="background:#e74c3c;color:white;white-space:nowrap;" onclick="return confirm('Send this PO back to Finance (Step 6)?');">↩ Send Back</button>
                         </form>
                     </div>
                     <?php else: ?>

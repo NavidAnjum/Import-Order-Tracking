@@ -13,23 +13,35 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $shipment_id = intval($_POST['shipment_id'] ?? 0);
     $import_type = trim($_POST['import_type'] ?? '');
+    $im7_option = trim($_POST['im7_option'] ?? '');
     $bond_clearance_date = !empty($_POST['bond_clearance_date']) ? $_POST['bond_clearance_date'] : null;
     $bond_clearance_remarks = trim($_POST['bond_clearance_remarks'] ?? '');
+    $duty_amount = in_array($import_type, ['im4', 'btma']) ? floatval($_POST['duty_amount'] ?? 0) : null;
 
     if ($po_id > 0 && $import_type) {
-        $newStatus = 'bond_cleared';
         $stmt = $conn->prepare("UPDATE purchase_orders SET
-            import_type = ?, bond_clearance_date = ?, bond_clearance_remarks = ?,
-            status = ?, updated_at = NOW() WHERE id = ?");
-        $stmt->bind_param("ssssi", $import_type, $bond_clearance_date, $bond_clearance_remarks, $newStatus, $po_id);
+            import_type = ?, im7_option = ?, bond_clearance_date = ?, bond_clearance_remarks = ?,
+            duty_amount = ?, updated_at = NOW() WHERE id = ?");
+        $stmt->bind_param("ssssdi", $import_type, $im7_option, $bond_clearance_date, $bond_clearance_remarks, $duty_amount, $po_id);
         if ($stmt->execute()) {
-            $message = 'Bond clearance saved! Ready for Finance.';
+            $message = 'Bond clearance saved!';
             $messageType = 'success';
-            // Advance shipment current_step
-            if ($shipment_id > 0) {
-                $conn->query("UPDATE shipments SET current_step = 'bond_cleared' WHERE id = $shipment_id");
+            if ($action === 'submit') {
+                $conn->query("UPDATE purchase_orders SET status='bond_cleared', updated_at=NOW() WHERE id=$po_id");
+                // Advance shipment current_step
+                if ($shipment_id > 0) {
+                    if ($import_type === 'local') {
+                        // Local POs skip Finance (step 15) & Truck Loading (step 13) — straight to Store
+                        $conn->query("UPDATE shipments SET current_step = 'truck_loaded' WHERE id = $shipment_id");
+                        $message = 'Bond clearance saved! Ready for Store Receiving.';
+                    } else {
+                        $conn->query("UPDATE shipments SET current_step = 'bond_cleared' WHERE id = $shipment_id");
+                        $message = 'Bond clearance saved! Ready for Finance.';
+                    }
+                }
             }
         }
         $stmt->close();
@@ -68,6 +80,7 @@ $pendingResult = $conn->query("
     JOIN purchase_orders po ON s.po_id = po.id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     WHERE s.current_step IN ('coordination_done', 'docs_endorsed_shared', 'local_bank_submitted')
+    AND (po.bond_type IS NULL OR po.bond_type = 'bond')
     ORDER BY s.updated_at DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingShipments[] = $row; } }
@@ -162,6 +175,12 @@ $conn->close();
                             if ($lt) echo ' (' . ucfirst($lt) . ')';
                             if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
                         ?></span></div>
+                        <?php if (!empty($selectedShipment['invoice_amount']) && floatval($selectedShipment['invoice_amount']) > 0): ?>
+                        <div class="detail-item"><label>Invoice Amount</label><span style="color: #27ae60; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedShipment['invoice_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
+                        <?php if (!empty($selectedPO['duty_amount']) && floatval($selectedPO['duty_amount']) > 0): ?>
+                        <div class="detail-item"><label>Duty Amount</label><span style="color: #e67e22; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedPO['duty_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
                     </div>
 
                     <!-- Items Table -->
@@ -185,6 +204,17 @@ $conn->close();
 
                         <!-- 1. Import Type Selection -->
                         <div style="background: #fff; border: 2px solid #3498db; border-radius: 8px; padding: 15px; margin-top: 20px; margin-bottom: 15px;">
+                            <?php if (($selectedPO['import_type'] ?? '') === 'local'): ?>
+                            <h4 style="margin: 0 0 15px 0; color: #2c3e50;">1️⃣ Bond Type *</h4>
+                            <div style="display: grid; grid-template-columns: 1fr; gap: 10px; max-width: 250px;">
+                                <label class="import-type-card selected" style="padding: 15px; border: 2px solid #27ae60; border-radius: 8px; cursor: pointer; text-align: center; background: #d4edda;">
+                                    <input type="radio" name="import_type" value="local" checked style="display: none;">
+                                    <div style="font-size: 24px;">🟢</div>
+                                    <strong>Vat Chalan</strong>
+                                    <small style="display: block; color: #7f8c8d;">Local Purchase</small>
+                                </label>
+                            </div>
+                            <?php else: ?>
                             <h4 style="margin: 0 0 15px 0; color: #2c3e50;">1️⃣ Select Import Type *</h4>
                             <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;">
                                 <label class="import-type-card <?php echo ($selectedPO['import_type'] ?? '') == 'im4' ? 'selected' : ''; ?>" style="padding: 15px; border: 2px solid #ddd; border-radius: 8px; cursor: pointer; text-align: center; background: white;">
@@ -206,6 +236,43 @@ $conn->close();
                                     <small style="display: block; color: #7f8c8d;">Reduced Duty</small>
                                 </label>
                             </div>
+                            <?php endif; ?>
+                        </div>
+
+                        <!-- IM7 Sub-options -->
+                        <div id="im7OptionsBox" style="background: #f3e8fd; border: 2px solid #9b59b6; border-radius: 8px; padding: 15px; margin-bottom: 15px; display: <?php echo ($selectedPO['import_type'] ?? '') == 'im7' ? 'block' : 'none'; ?>;">
+                            <h4 style="margin: 0 0 15px 0; color: #9b59b6;">2️⃣ IM7 Bond Option (Required for IM7)</h4>
+                            <div style="display: flex; flex-direction: column; gap: 10px;">
+                                <label style="display: flex; align-items: center; gap: 10px; padding: 12px; background: white; border: 2px solid #ddd; border-radius: 8px; cursor: pointer;">
+                                    <input type="radio" name="im7_option" value="bank_guarantee" <?php echo ($selectedPO['im7_option'] ?? '') == 'bank_guarantee' ? 'checked' : ''; ?>>
+                                    <div>
+                                        <strong>🏦 Bank Guarantee</strong>
+                                        <small style="display: block; color: #7f8c8d;">Full duty kept with bank. Refundable if quota fully used.</small>
+                                    </div>
+                                </label>
+                                <label style="display: flex; align-items: center; gap: 10px; padding: 12px; background: white; border: 2px solid #ddd; border-radius: 8px; cursor: pointer;">
+                                    <input type="radio" name="im7_option" value="entitlement_extension" <?php echo ($selectedPO['im7_option'] ?? '') == 'entitlement_extension' ? 'checked' : ''; ?>>
+                                    <div>
+                                        <strong>📈 Entitlement Extension</strong>
+                                        <small style="display: block; color: #7f8c8d;">Increase quota based on average monthly usage.</small>
+                                    </div>
+                                </label>
+                                <label style="display: flex; align-items: center; gap: 10px; padding: 12px; background: white; border: 2px solid #ddd; border-radius: 8px; cursor: pointer;">
+                                    <input type="radio" name="im7_option" value="unconditional_disposal" <?php echo ($selectedPO['im7_option'] ?? '') == 'unconditional_disposal' ? 'checked' : ''; ?>>
+                                    <div>
+                                        <strong>✅Deferment Condition </strong>
+                                        <small style="display: block; color: #7f8c8d;"> Biyojon Shorto </small>
+                                    </div>
+                                </label>
+                                <label style="display: flex; align-items: center; gap: 10px; padding: 12px; background: white; border: 2px solid #ddd; border-radius: 8px; cursor: pointer;">
+                                    <input type="radio" name="im7_option" value="current_entitlement" <?php echo ($selectedPO['im7_option'] ?? '') == 'current_entitlement' ? 'checked' : ''; ?>>
+                                    <div>
+                                        <strong>🟠 Current Entitlement</strong>
+                                        <small style="display: block; color: #7f8c8d;">From Current Entitlement</small>
+                                    </div>
+                                </label>
+                            </div>
+                            <p style="margin: 15px 0 0 0; color: #9b59b6; font-size: 12px;">⚠️ IM7 will deduct from raw material quota upon approval.</p>
                         </div>
 
                         <!-- 2. Clearance Details -->
@@ -215,6 +282,11 @@ $conn->close();
                                 <label>Bond Clearance Date</label>
                                 <input type="date" name="bond_clearance_date" value="<?php echo $selectedPO['bond_clearance_date'] ?? ''; ?>">
                             </div>
+                            <div id="dutyAmountBox" class="form-group" style="display:<?php echo in_array($selectedPO['import_type'] ?? '', ['im4','btma']) ? 'block' : 'none'; ?>;">
+                                <label>Duty Amount</label>
+                                <input type="number" name="duty_amount" step="0.01" min="0" placeholder="0.00"
+                                       value="<?php echo htmlspecialchars($selectedPO['duty_amount'] ?? ''); ?>">
+                            </div>
                             <div class="form-group">
                                 <label>Remarks</label>
                                 <textarea name="bond_clearance_remarks" rows="3" placeholder="Any notes..."><?php echo htmlspecialchars($selectedPO['bond_clearance_remarks'] ?? ''); ?></textarea>
@@ -222,7 +294,9 @@ $conn->close();
                         </div>
 
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
-                            <button type="submit" name="save_data" class="btn btn-success">💾 Save & Route</button>
+                            <input type="hidden" name="save_data" value="1">
+                            <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                            <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                             <a href="15-finance-btma.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Finance →</a>
                         </div>
 
@@ -252,9 +326,11 @@ function selectImportType() {
             card.style.background = 'white';
         }
     });
+    const im7Checked = document.querySelector('input[name="import_type"][value="im7"]')?.checked;
+    const box = document.getElementById('im7OptionsBox');
+    if (box) box.style.display = im7Checked ? 'block' : 'none';
 }
 
-// Initialize card styles on page load
 document.addEventListener('DOMContentLoaded', function() {
     document.querySelectorAll('input[name="import_type"]').forEach(r => {
         const card = r.closest('.import-type-card');
@@ -262,7 +338,9 @@ document.addEventListener('DOMContentLoaded', function() {
             card.style.borderColor = '#27ae60';
             card.style.background = '#d4edda';
         }
+        r.addEventListener('change', selectImportType);
     });
+    selectImportType();
 });
 </script>
 <?php include 'includes/footer.php'; ?>

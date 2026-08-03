@@ -9,40 +9,45 @@ function sidebarActive($page) {
 $mainItems = [
     '01-requisition.php' => '1. Requisition',
     '02-purchase-pi-po.php' => '2. Purchase (PI/PO)',
-    '2.5-bond-processing.php' => '2.5 Bond Processing',
-    '03-commercial-bank-submission.php' => '3. Commercial (Bank)',
-    '04-purchase-buyer-feedback.php' => '4. Purchase (Feedback)',
-    '05-commercial-feedback-submission.php' => '5. Commercial (Feedback)',
-    '06-finance-clearing.php' => '6. Finance',
-    '07-commercial-transmitted-lc.php' => '7. Commercial (LC)',
-    '08-purchase-lc-to-supplier.php' => '8. Purchase (LC to Supplier)',
-    '09-shipment.php' => '9. Shipment',
-    '09-5-finance-amount.php' => '9.5 Finance Amount',
+    '2.5-bond-processing.php' => '3. Bond Processing',
+    '03-commercial-bank-submission.php' => '4. Commercial (Bank)',
+    '04-purchase-buyer-feedback.php' => '5. Purchase (Feedback)',
+    '05-commercial-feedback-submission.php' => '6. Commercial (Feedback)',
+    '06-finance-clearing.php' => '7. Finance',
+    '07-commercial-transmitted-lc.php' => '8. Commercial (LC)',
+    '08-purchase-lc-to-supplier.php' => '9. Purchase (LC to Supplier)',
+    '09-shipment.php' => '10. Shipment',
+    '09-5-finance-amount.php' => '11. Finance Amount',
 ];
 $seaItems = [
-    '10-commercial-docs.php' => '10a. Original Docs (Sea)',
+    '10-commercial-docs.php' => '12a. Original Docs (Sea)',
 ];
 $nonSeaItems = [
-    '10-commercial-endorsed-docs.php' => '10b. Endorsed Docs (Non-Sea)',
+    '10-commercial-endorsed-docs.php' => '12b. Endorsed Docs (Non-Sea)',
 ];
 $logisticsItems = [
-    '11-logistics-cnf.php' => '11. Logistics (CNF)',
-    '12-logistics-coordination.php' => '12. Logistics (Coord)',
+    '11-logistics-cnf.php' => '13. Logistics (CNF)',
+    '12-logistics-coordination.php' => '14. Logistics (Coord)',
 ];
 $commonItems = [
-    '14-bond-department.php' => 'Bond Dept',
-    '15-finance-btma.php' => 'Finance',
-    '13-logistics-truck-loading.php' => 'Truck Loading',
-    '16-store-receiving.php' => 'Store Receiving',
+    '14-bond-department.php' => '15. Bond Dept',
+    '15-finance-btma.php' => '16. Finance (BTMA)',
+    '13-logistics-truck-loading.php' => '17. Truck Loading',
+    '16-store-receiving.php' => '18. Store Receiving',
 ];
 $localPurchaseItems = [
     'local-purchase-chalan.php' => 'VAT Chalan Entry',
     'local-purchase-bond.php' => 'VAT Chalan (Bond)',
 ];
+$referenceItems = [
+    'hs-codes.php' => 'HS Code Reference',
+    'units-reference.php' => 'Units Reference',
+];
 $bottomItems = [
     'dashboard.php' => '&larr; Back to Dashboard',
     'bond_master.php' => '&larr; Back to BOND',
     'master_data/index.php' => 'Master Data',
+    'master_data/items.php' => 'Master Items',
 ];
 ?>
 <div class="sidebar">
@@ -103,7 +108,15 @@ $bottomItems = [
             <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive($pg); ?>><?php echo $label; ?></a></li>
         <?php endif; endforeach; endif; ?>
 
+        <?php if (isLoggedIn()): ?>
+        <li style="padding: 5px 10px; color: #8e9eab; font-size: 11px; font-weight: 600; margin-top: 10px;">REFERENCE:</li>
+        <?php foreach ($referenceItems as $pg => $label): ?>
+            <li><a href="<?php echo $pg; ?>"<?php echo sidebarActive($pg); ?>><?php echo $label; ?></a></li>
+        <?php endforeach; endif; ?>
+
         <hr style="border-color:#34495e; margin:20px 0;">
+
+        <hr style="border-color:#34495e; margin:10px 0;">
 
         <?php foreach ($bottomItems as $pg => $label):
             if (hasPageAccess($pg)): ?>

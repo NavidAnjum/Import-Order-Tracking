@@ -12,6 +12,12 @@ $message = '';
 $messageType = '';
 
 // Helper: column exists
+function tableExists($conn, $table) {
+    $safeTable = $conn->real_escape_string($table);
+    $res = $conn->query("SHOW TABLES LIKE '$safeTable'");
+    return $res && $res->num_rows > 0;
+}
+
 function columnExists($conn, $table, $column) {
     $safeTable = $conn->real_escape_string($table);
     $safeCol = $conn->real_escape_string($column);
@@ -23,10 +29,14 @@ $hasPaymentType = columnExists($conn, 'purchase_orders', 'payment_type');
 $hasLcType = columnExists($conn, 'purchase_orders', 'lc_type');
 $hasDeferredDays = columnExists($conn, 'purchase_orders', 'lc_deferred_days');
 $hasPoLcAmount = columnExists($conn, 'purchase_orders', 'po_lc_amount');
+$hasBankName = columnExists($conn, 'purchase_orders', 'bank_name');
+$hasLienBankId = columnExists($conn, 'purchase_orders', 'lien_bank_id');
+$hasLienBanks = tableExists($conn, 'lien_banks');
 
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_commercial'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $bank_submission_date = !empty($_POST['bank_submission_date']) ? $_POST['bank_submission_date'] : null;
     $draft_lc_sharing_date = !empty($_POST['draft_lc_sharing_date']) ? $_POST['draft_lc_sharing_date'] : null;
     $commercial_remarks = trim($_POST['commercial_remarks'] ?? '');
@@ -34,13 +44,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_commercial'])) {
     $lc_type = trim($_POST['lc_type'] ?? '');
     $lc_deferred_days = trim($_POST['lc_deferred_days'] ?? '');
     $lc_deferred_days = $lc_deferred_days === '' ? null : intval($lc_deferred_days);
-    
+
     if ($po_id > 0) {
-        $sql = "UPDATE purchase_orders SET 
+        $sql = "UPDATE purchase_orders SET
             bank_submission_date = ?, draft_lc_sharing_date = ?, commercial_remarks = ?";
         $types = "sss";
         $params = [$bank_submission_date, $draft_lc_sharing_date, $commercial_remarks];
-        
+
         if ($hasPaymentType) {
             $sql .= ", payment_type = ?";
             $types .= "s";
@@ -56,12 +66,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_commercial'])) {
             $types .= "i";
             $params[] = $lc_deferred_days;
         }
-        
-        $sql .= ", commercial_status = 'submitted', status = 'commercial_processing',
-            updated_at = NOW() WHERE id = ?";
+
+        $sql .= ", updated_at = NOW() WHERE id = ?";
         $types .= "i";
         $params[] = $po_id;
-        
+
         $stmt = $conn->prepare($sql);
         if ($stmt) {
             $bind = [$types];
@@ -70,33 +79,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_commercial'])) {
             }
             call_user_func_array([$stmt, 'bind_param'], $bind);
         }
-        
+
         if ($stmt && $stmt->execute()) {
             $message = 'Commercial details saved successfully!';
             $messageType = 'success';
 
-            // For local import type, auto-create shipment record for per-shipment workflow
-            $poCheck = $conn->query("SELECT import_type, current_shipment_id FROM purchase_orders WHERE id = $po_id");
-            $poData = $poCheck ? $poCheck->fetch_assoc() : null;
-            if ($poData && $poData['import_type'] === 'local' && empty($poData['current_shipment_id'])) {
-                $stmtShip = $conn->prepare("INSERT INTO shipments (po_id, shipment_number, shipment_mode, current_step, created_at, updated_at) VALUES (?, 1, 'from_local_warehouse', 'local_bank_submitted', NOW(), NOW())");
-                $stmtShip->bind_param("i", $po_id);
-                if ($stmtShip->execute()) {
-                    $newShipmentId = $conn->insert_id;
-                    // Create shipment_items for all PO items (full ordered qty)
-                    $itemsRes = $conn->query("SELECT id, ordered_qty FROM po_items WHERE po_id = $po_id");
-                    if ($itemsRes) {
-                        $stmtItem = $conn->prepare("INSERT INTO shipment_items (po_id, shipment_id, po_item_id, shipped_qty) VALUES (?, ?, ?, ?)");
-                        while ($it = $itemsRes->fetch_assoc()) {
-                            $stmtItem->bind_param("iiid", $po_id, $newShipmentId, $it['id'], $it['ordered_qty']);
-                            $stmtItem->execute();
+            if ($action === 'submit') {
+                $conn->query("UPDATE purchase_orders SET commercial_status='submitted', status='commercial_processing', updated_at=NOW() WHERE id=$po_id");
+
+                // For local import type, auto-create shipment record for per-shipment workflow
+                $poCheck = $conn->query("SELECT import_type, current_shipment_id FROM purchase_orders WHERE id = $po_id");
+                $poData = $poCheck ? $poCheck->fetch_assoc() : null;
+                if ($poData && $poData['import_type'] === 'local' && empty($poData['current_shipment_id'])) {
+                    $stmtShip = $conn->prepare("INSERT INTO shipments (po_id, shipment_number, shipment_mode, current_step, created_at, updated_at) VALUES (?, 1, 'from_local_warehouse', 'local_bank_submitted', NOW(), NOW())");
+                    $stmtShip->bind_param("i", $po_id);
+                    if ($stmtShip->execute()) {
+                        $newShipmentId = $conn->insert_id;
+                        // Create shipment_items for all PO items (full ordered qty)
+                        $itemsRes = $conn->query("SELECT id, ordered_qty FROM po_items WHERE po_id = $po_id");
+                        if ($itemsRes) {
+                            $stmtItem = $conn->prepare("INSERT INTO shipment_items (po_id, shipment_id, po_item_id, shipped_qty) VALUES (?, ?, ?, ?)");
+                            while ($it = $itemsRes->fetch_assoc()) {
+                                $stmtItem->bind_param("iiid", $po_id, $newShipmentId, $it['id'], $it['ordered_qty']);
+                                $stmtItem->execute();
+                            }
+                            $stmtItem->close();
                         }
-                        $stmtItem->close();
+                        // Update PO tracking fields
+                        $conn->query("UPDATE purchase_orders SET current_shipment_id = $newShipmentId, shipment_count = 1, shipment_mode = 'from_local_warehouse' WHERE id = $po_id");
                     }
-                    // Update PO tracking fields
-                    $conn->query("UPDATE purchase_orders SET current_shipment_id = $newShipmentId, shipment_count = 1, shipment_mode = 'from_local_warehouse' WHERE id = $po_id");
+                    $stmtShip->close();
                 }
-                $stmtShip->close();
             }
         } else {
             $message = 'Error: ' . ($stmt ? $stmt->error : $conn->error);
@@ -110,6 +123,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_commercial'])) {
 $selectedPoId = intval($_GET['po_id'] ?? 0);
 $selectedPO = null;
 $poItems = [];
+$displayBankName = '';
 
 if ($selectedPoId > 0) {
     $poResult = $conn->query("
@@ -128,6 +142,18 @@ if ($selectedPoId > 0) {
             $poItems[] = $item;
         }
     }
+
+    if ($selectedPO) {
+        if ($hasBankName && !empty($selectedPO['bank_name'])) {
+            $displayBankName = trim($selectedPO['bank_name']);
+        } elseif ($hasLienBankId && $hasLienBanks && !empty($selectedPO['lien_bank_id'])) {
+            $bankId = intval($selectedPO['lien_bank_id']);
+            $bankRes = $conn->query("SELECT name FROM lien_banks WHERE id = $bankId LIMIT 1");
+            if ($bankRes && $bankRow = $bankRes->fetch_assoc()) {
+                $displayBankName = trim($bankRow['name']);
+            }
+        }
+    }
 }
 
 // Get all POs approved by Bond (ready for commercial)
@@ -138,7 +164,12 @@ $pendingResult = $conn->query("
     FROM purchase_orders po
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     LEFT JOIN po_items pi ON po.id = pi.po_id
-    WHERE po.bond_status = 'approved' AND (po.commercial_status IS NULL OR po.commercial_status != 'submitted')
+    WHERE (
+        po.bond_status = 'approved'
+        OR po.bond_type = 'no_bond'
+    )
+    AND (po.commercial_status IS NULL OR po.commercial_status != 'submitted')
+    AND po.po_no IS NOT NULL AND po.po_no != ''
     GROUP BY po.id
     ORDER BY po.bond_approval_date DESC
 ");
@@ -233,7 +264,7 @@ $conn->close();
                     <div class="po-card <?php echo ($selectedPoId == $po['id']) ? 'active' : ''; ?>" 
                          onclick="window.location.href='03-commercial-bank-submission.php?po_id=<?php echo $po['id']; ?>'">
                         <div class="po-card-header">
-                            <h4><?php echo htmlspecialchars($po['po_no']); ?></h4>
+                            <h4>PO Number: <?php echo htmlspecialchars($po['po_no']); ?></h4>
                             <span class="badge badge-<?php echo $po['import_type'] ?? 'im4'; ?>">
                                 <?php echo strtoupper($po['import_type'] ?? 'N/A'); ?>
                             </span>
@@ -241,7 +272,7 @@ $conn->close();
                         <div class="po-card-body">
                             <p><strong>Req:</strong> <?php echo htmlspecialchars($po['req_no']); ?></p>
                             <p><strong>Supplier:</strong> <?php echo htmlspecialchars($po['supplier_name'] ?? 'N/A'); ?></p>
-                            <p><strong>Amount:</strong> ৳<?php echo number_format($po['total_amount'] ?? 0, 2); ?></p>
+                            <p><strong>Amount:</strong> <?php echo formatCurrency($po['total_amount'] ?? 0, $po['currency'] ?? 'BDT'); ?></p>
                             <p><strong>Bond Approved:</strong> <?php echo $po['bond_approval_date'] ? date('d-m-Y', strtotime($po['bond_approval_date'])) : 'N/A'; ?></p>
                             <?php if ($po['commercial_status'] == 'submitted'): ?>
                             <span class="badge badge-submitted" style="margin-top: 5px;">✓ Bank Submitted</span>
@@ -259,7 +290,7 @@ $conn->close();
             <div>
                 <?php if ($selectedPO): ?>
                 <div class="po-details">
-                    <h3>PO Details: <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
+                    <h3>PO Details: PO Number <?php echo htmlspecialchars($selectedPO['po_no']); ?></h3>
                     
                     <div class="detail-row">
                         <div class="detail-item">
@@ -281,7 +312,7 @@ $conn->close();
                         <?php if ($hasPoLcAmount && !empty($selectedPO['po_lc_amount'])): ?>
                         <div class="detail-item">
                             <label>PO/LC Amount</label>
-                            <span style="color:#27ae60; font-size:16px;">৳<?php echo number_format($selectedPO['po_lc_amount'], 2); ?></span>
+                            <span style="color:#27ae60; font-size:16px;"><?php echo formatCurrency($selectedPO['po_lc_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span>
                         </div>
                         <?php endif; ?>
                     </div>
@@ -313,6 +344,12 @@ $conn->close();
                             <label>PO Date</label>
                             <span><?php echo $selectedPO['po_date'] ? date('d-m-Y', strtotime($selectedPO['po_date'])) : 'N/A'; ?></span>
                         </div>
+                        <?php if ($displayBankName !== ''): ?>
+                        <div class="detail-item">
+                            <label>Bank Name</label>
+                            <span><?php echo htmlspecialchars($displayBankName); ?></span>
+                        </div>
+                        <?php endif; ?>
                     </div>
 
                     <div class="timeline">
@@ -331,6 +368,7 @@ $conn->close();
                                 <small><?php echo $selectedPO['po_date'] ? date('d-m-Y', strtotime($selectedPO['po_date'])) : ''; ?></small>
                             </div>
                         </div>
+                        <?php if (($selectedPO['bond_type'] ?? 'bond') !== 'no_bond'): ?>
                         <div class="timeline-item">
                             <div class="timeline-dot completed"></div>
                             <div class="timeline-content">
@@ -338,6 +376,7 @@ $conn->close();
                                 <small><?php echo $selectedPO['bond_approval_date'] ? date('d-m-Y', strtotime($selectedPO['bond_approval_date'])) : ''; ?> - <?php echo strtoupper($selectedPO['import_type'] ?? ''); ?></small>
                             </div>
                         </div>
+                        <?php endif; ?>
                         <div class="timeline-item">
                             <div class="timeline-dot <?php echo $selectedPO['bank_submission_date'] ? 'completed' : 'current'; ?>"></div>
                             <div class="timeline-content">
@@ -375,15 +414,15 @@ $conn->close();
                                 <td><code><?php echo htmlspecialchars($item['item_code']); ?></code></td>
                                 <td><?php echo htmlspecialchars($item['item_name']); ?></td>
                                 <td style="text-align: right;"><?php echo number_format($item['ordered_qty'], 2); ?></td>
-                                <td style="text-align: right;">৳<?php echo number_format($item['unit_price'], 2); ?></td>
-                                <td style="text-align: right; font-weight: 600;">৳<?php echo number_format($item['total_amount'], 2); ?></td>
+                                <td style="text-align: right;"><?php echo formatCurrency($item['unit_price'], $selectedPO['currency'] ?? 'BDT'); ?></td>
+                                <td style="text-align: right; font-weight: 600;"><?php echo formatCurrency($item['total_amount'], $selectedPO['currency'] ?? 'BDT'); ?></td>
                             </tr>
                             <?php endforeach; ?>
                         </tbody>
                         <tfoot>
                             <tr style="background: #2c3e50; color: white;">
                                 <td colspan="4" style="text-align: right; font-weight: 600;">Grand Total:</td>
-                                <td style="text-align: right; font-weight: 600;">৳<?php echo number_format($grandTotal, 2); ?></td>
+                                <td style="text-align: right; font-weight: 600;"><?php echo formatCurrency($grandTotal, $selectedPO['currency'] ?? 'BDT'); ?></td>
                             </tr>
                         </tfoot>
                     </table>
@@ -399,7 +438,9 @@ $conn->close();
                                     <select name="payment_type" id="payment_type" required onchange="toggleLcFields()">
                                         <option value="">-- Select Payment Type --</option>
                                         <option value="lc" <?php echo (($selectedPO['payment_type'] ?? '') === 'lc') ? 'selected' : ''; ?>>LC</option>
+                                        <option value="edf" <?php echo (($selectedPO['payment_type'] ?? '') === 'edf') ? 'selected' : ''; ?>>EDF</option>
                                         <option value="tt" <?php echo (($selectedPO['payment_type'] ?? '') === 'tt') ? 'selected' : ''; ?>>TT (Telegraphic Transfer)</option>
+                                        <option value="cad" <?php echo (($selectedPO['payment_type'] ?? '') === 'cad') ? 'selected' : ''; ?>>CAD (Cash Against Documents)</option>
                                     </select>
                                 </div>
                                 <div class="form-group" id="lc_type_group" style="display:none;">
@@ -417,9 +458,9 @@ $conn->close();
                                            value="<?php echo htmlspecialchars($selectedPO['lc_deferred_days'] ?? ''); ?>">
                                 </div>
                                 <div class="form-group">
-                                    <label>Bank Submission Date *</label>
+                                    <label>Bank Submission Date</label>
                                     <input type="date" name="bank_submission_date" 
-                                           value="<?php echo $selectedPO['bank_submission_date'] ?? ''; ?>" required>
+                                           value="<?php echo $selectedPO['bank_submission_date'] ?? ''; ?>">
                                     <small style="color: #7f8c8d;">Date documents submitted to bank</small>
                                 </div>
                                 <div class="form-group">
@@ -436,9 +477,9 @@ $conn->close();
                             </div>
                             
                             <div style="display: flex; gap: 15px; margin-top: 15px;">
-                                <button type="submit" name="save_commercial" class="btn btn-success">
-                                    💾 Save Commercial Details
-                                </button>
+                                <input type="hidden" name="save_commercial" value="1">
+                                <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                                <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                                 <?php if ($selectedPO['bank_submission_date']):
                                     if (($selectedPO['import_type'] ?? '') == 'local'): ?>
                                     <a href="14-bond-department.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo intval($selectedPO['current_shipment_id'] ?? 0); ?>" class="btn btn-primary" style="text-decoration: none;">

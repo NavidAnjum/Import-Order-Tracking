@@ -2,7 +2,8 @@
   "permissions": {
     "allow": [
       "Bash(/e/xampp/mysql/bin/mysql:*)",
-      "Bash(grep:*)"
+      "Bash(grep:*)",
+      "Bash(where:*)"
     ]
   }
 }

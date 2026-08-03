@@ -13,6 +13,7 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $shipment_id = intval($_POST['shipment_id'] ?? 0);
     $endorsed_copy_receiving_date = !empty($_POST['endorsed_copy_receiving_date']) ? $_POST['endorsed_copy_receiving_date'] : null;
     $endorsed_copy_sharing_date = !empty($_POST['endorsed_copy_sharing_date']) ? $_POST['endorsed_copy_sharing_date'] : null;
@@ -21,7 +22,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     if ($po_id > 0) {
         $stmt = $conn->prepare("UPDATE purchase_orders SET
             endorsed_copy_receiving_date = ?, endorsed_copy_sharing_date = ?, endorsed_docs_comment = ?,
-            status = 'endorsed_docs_received', updated_at = NOW() WHERE id = ?");
+            updated_at = NOW() WHERE id = ?");
         $stmt->bind_param("sssi", $endorsed_copy_receiving_date, $endorsed_copy_sharing_date, $endorsed_docs_comment, $po_id);
         if ($stmt->execute()) {
             $message = 'Endorsed copy document details saved!';
@@ -29,12 +30,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
         }
         $stmt->close();
 
-        // Update shipment current_step
-        if ($shipment_id > 0) {
-            $stmtShip = $conn->prepare("UPDATE shipments SET current_step = 'docs_endorsed_shared' WHERE id = ?");
-            $stmtShip->bind_param("i", $shipment_id);
-            $stmtShip->execute();
-            $stmtShip->close();
+        if ($action === 'submit') {
+            $conn->query("UPDATE purchase_orders SET status='endorsed_docs_received', updated_at=NOW() WHERE id=$po_id");
+            // Update shipment current_step
+            if ($shipment_id > 0) {
+                $stmtShip = $conn->prepare("UPDATE shipments SET current_step = 'docs_endorsed_shared' WHERE id = ?");
+                $stmtShip->bind_param("i", $shipment_id);
+                $stmtShip->execute();
+                $stmtShip->close();
+            }
         }
     }
 }
@@ -162,6 +166,9 @@ $conn->close();
                             if ($lt) echo ' (' . ucfirst($lt) . ')';
                             if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
                         ?></span></div>
+                        <?php if (!empty($selectedShipment['invoice_amount']) && floatval($selectedShipment['invoice_amount']) > 0): ?>
+                        <div class="detail-item"><label>Invoice Amount</label><span style="color: #27ae60; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedShipment['invoice_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
                     </div>
 
                     <form method="POST">
@@ -189,7 +196,9 @@ $conn->close();
                         </div>
 
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
-                            <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
+                            <input type="hidden" name="save_data" value="1">
+                            <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                            <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                             <?php if ($selectedPO['endorsed_copy_sharing_date']): ?>
                             <a href="14-bond-department.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Bond Department →</a>
                             <?php endif; ?>

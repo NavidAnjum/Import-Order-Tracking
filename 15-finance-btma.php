@@ -12,38 +12,30 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $shipment_id = intval($_POST['shipment_id'] ?? 0);
     $btma_money_status = isset($_POST['funds_available']) ? 'available' : 'pending';
     $btma_finance_date = date('Y-m-d'); // Auto system date
     $btma_finance_remarks = trim($_POST['btma_finance_remarks'] ?? '');
-    $deferred_lc_payment_date = !empty($_POST['deferred_lc_payment_date']) ? $_POST['deferred_lc_payment_date'] : null;
+    $btma_amount = floatval($_POST['btma_amount'] ?? 0);
 
     if ($po_id > 0) {
-        $newStatus = ($btma_money_status == 'available') ? 'btma_approved' : 'btma_pending_funds';
-
-        // Check if deferred_lc_payment_date column exists
-        $hasDeferred = false;
-        $colCheck = $conn->query("SHOW COLUMNS FROM purchase_orders LIKE 'deferred_lc_payment_date'");
-        if ($colCheck && $colCheck->num_rows > 0) $hasDeferred = true;
-
-        if ($hasDeferred) {
-            $stmt = $conn->prepare("UPDATE purchase_orders SET
-                btma_money_status = ?, btma_finance_date = ?, btma_finance_remarks = ?,
-                deferred_lc_payment_date = ?, status = ?, updated_at = NOW() WHERE id = ?");
-            $stmt->bind_param("sssssi", $btma_money_status, $btma_finance_date, $btma_finance_remarks, $deferred_lc_payment_date, $newStatus, $po_id);
-        } else {
-            $stmt = $conn->prepare("UPDATE purchase_orders SET
-                btma_money_status = ?, btma_finance_date = ?, btma_finance_remarks = ?,
-                status = ?, updated_at = NOW() WHERE id = ?");
-            $stmt->bind_param("ssssi", $btma_money_status, $btma_finance_date, $btma_finance_remarks, $newStatus, $po_id);
-        }
+        $stmt = $conn->prepare("UPDATE purchase_orders SET
+            btma_money_status = ?, btma_finance_date = ?, btma_finance_remarks = ?,
+            btma_amount = ?, updated_at = NOW() WHERE id = ?");
+        $stmt->bind_param("sssdi", $btma_money_status, $btma_finance_date, $btma_finance_remarks, $btma_amount, $po_id);
         if ($stmt->execute()) {
-            // Advance shipment current_step
-            if ($shipment_id > 0) {
-                $conn->query("UPDATE shipments SET current_step = 'btma_done' WHERE id = $shipment_id");
-            }
-            $message = 'Finance details saved! Ready for Truck Loading.';
+            $message = 'Finance details saved!';
             $messageType = 'success';
+            if ($action === 'submit') {
+                $newStatus = ($btma_money_status == 'available') ? 'btma_approved' : 'btma_pending_funds';
+                $conn->query("UPDATE purchase_orders SET status='$newStatus', updated_at=NOW() WHERE id=$po_id");
+                // Advance shipment current_step
+                if ($shipment_id > 0) {
+                    $conn->query("UPDATE shipments SET current_step = 'btma_done' WHERE id = $shipment_id");
+                }
+                $message = 'Finance details saved! Ready for Truck Loading.';
+            }
         }
         $stmt->close();
     }
@@ -53,7 +45,7 @@ $selectedPoId = intval($_GET['po_id'] ?? 0);
 $selectedShipmentId = intval($_GET['shipment_id'] ?? ($_POST['shipment_id'] ?? 0));
 $selectedPO = null;
 if ($selectedPoId > 0) {
-    $poResult = $conn->query("SELECT po.*, r.req_no, r.department FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId");
+    $poResult = $conn->query("SELECT po.*, r.req_no, r.department, po.btma_amount FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId");
     if ($poResult) $selectedPO = $poResult->fetch_assoc();
 }
 
@@ -69,13 +61,14 @@ $pendingShipments = [];
 $pendingResult = $conn->query("
     SELECT s.*, po.po_no, po.supplier_name, po.bl_number, po.lc_number,
            po.import_type, po.bond_type_selection, po.bond_clearance_date, po.bond_clearance_remarks,
-           po.btma_money_status, po.btma_finance_date, po.btma_finance_remarks,
-           po.payment_type, po.lc_type, po.lc_deferred_days, po.deferred_lc_payment_date,
+           po.btma_money_status, po.btma_finance_date, po.btma_finance_remarks, po.btma_amount,
+           po.payment_type, po.lc_type, po.lc_deferred_days,
            r.req_no, r.department
     FROM shipments s
     JOIN purchase_orders po ON s.po_id = po.id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     WHERE s.current_step = 'bond_cleared'
+    AND (po.import_type IS NULL OR po.import_type != 'local')
     ORDER BY s.updated_at DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingShipments[] = $row; } }
@@ -160,6 +153,12 @@ $conn->close();
                             if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
                         ?></span></div>
                         <div class="detail-item"><label>Supplier</label><span><?php echo htmlspecialchars($selectedPO['supplier_name'] ?? 'N/A'); ?></span></div>
+                        <?php if (!empty($selectedShipment['invoice_amount']) && floatval($selectedShipment['invoice_amount']) > 0): ?>
+                        <div class="detail-item"><label>Invoice Amount</label><span style="color: #27ae60; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedShipment['invoice_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
+                        <?php if (!empty($selectedPO['btma_amount']) && floatval($selectedPO['btma_amount']) > 0): ?>
+                        <div class="detail-item"><label>BTMA Amount</label><span style="color: #f39c12; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedPO['btma_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
                     </div>
 
                     <form method="POST">
@@ -168,24 +167,26 @@ $conn->close();
                         
                         <div class="form-box">
                             <h4>💵 Finance Clearing Details</h4>
+                            <div class="form-grid" style="margin-bottom:15px;">
+                                <div class="form-group">
+                                    <label>Amount</label>
+                                    <input type="number" name="btma_amount" step="0.01" min="0" placeholder="0.00"
+                                           value="<?php echo htmlspecialchars($selectedPO['btma_amount'] ?? ''); ?>">
+                                </div>
+                            </div>
                             <div class="form-group" style="margin-bottom:15px;">
-                                <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-size:15px;">
+                                <label style="font-weight:600; font-size:15px; display:block; margin-bottom:8px;">Funds available?</label>
+                                <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:14px;">
                                     <input type="checkbox" name="funds_available" value="1"
                                            <?php echo (($selectedPO['btma_money_status'] ?? '') === 'available') ? 'checked' : ''; ?>
-                                           style="width:20px; height:20px; cursor:pointer;">
-                                    Is funds available?
+                                           style="width:18px; height:18px; cursor:pointer;">
+                                    Yes
                                 </label>
                             </div>
                             <?php if (!empty($selectedPO['btma_finance_date'])): ?>
                             <div class="form-group" style="margin-bottom:15px;">
                                 <label>Finance Date</label>
                                 <input type="text" value="<?php echo date('d-m-Y', strtotime($selectedPO['btma_finance_date'])); ?>" disabled style="background:#e9ecef; width:200px;">
-                            </div>
-                            <?php endif; ?>
-                            <?php if (($selectedPO['lc_type'] ?? '') === 'deferred'): ?>
-                            <div class="form-group" style="margin-bottom:15px;">
-                                <label>Payment Date (Deferred LC)</label>
-                                <input type="date" name="deferred_lc_payment_date" value="<?php echo $selectedPO['deferred_lc_payment_date'] ?? ''; ?>" style="width:250px;">
                             </div>
                             <?php endif; ?>
                             <div class="form-group">
@@ -195,7 +196,9 @@ $conn->close();
                         </div>
                         
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
-                            <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
+                            <input type="hidden" name="save_data" value="1">
+                            <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                            <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                             <?php if ($selectedPO['btma_money_status'] == 'available'): ?>
                             <a href="13-logistics-truck-loading.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Truck Loading →</a>
                             <?php endif; ?>

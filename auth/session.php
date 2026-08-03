@@ -7,6 +7,7 @@ if (session_status() == PHP_SESSION_NONE) {
 // Get the directory of this file to properly include config
 $authDir = __DIR__;
 require_once $authDir . '/config.php';
+require_once dirname($authDir) . '/includes/currency.php';
 
 // Check if user is logged in
 function isLoggedIn() {

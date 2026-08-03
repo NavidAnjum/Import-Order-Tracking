@@ -22,12 +22,12 @@
 
 **Route A - Sea Shipment (`by_sea`):**
 ```
-1 → 2 → 2.5 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 9.5 → 10a → 11 → 12 → 14 → 15 → 13 → 16
+1 -> 2 -> 2.5 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> 9.5 -> 10a -> 11 -> 12 -> 14 -> 15 -> 13 -> 16
 ```
 
 **Route B - Non-Sea Shipment (`by_road`, `by_air`, `from_epz`, `from_local_warehouse`):**
 ```
-1 → 2 → 2.5 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 9.5 → 10b → 14 → 15 → 13 → 16
+1 -> 2 -> 2.5 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> 9.5 -> 10b -> 14 -> 15 -> 13 -> 16
 ```
 
 > Steps 14 (Bond Dept) and 15 (Finance BTMA) are **common** to both routes.
@@ -42,32 +42,52 @@
 ### Features
 - **Filterable list** of all Purchase Orders with status tracking
 - **Search** by PO number, supplier name, requisition number, or LC number
-- **Status filters:** Active, Completed, In Transit
-- **Additional filters:** Department, Shipment Mode, Date Range
+- **Status filters:** Active, Completed, In Transit, All Orders
+- **Additional filters:** Department workload, Shipment Mode, Requisition Unit, Date Range
 - **Sortable columns:** PO Number, Req No, Supplier, LC Number, Last Updated
 - **Pagination:** 10 POs per page
 - **Visual workflow progress** for each PO showing which step it's currently at
+- **Summary cards:** Total Orders, Active/In Progress, In Transit, Completed, Active Order Value, VAT Chalans
+- **Requisition Summary:** Total requisitions, unit-wise counts, and requisitions without PO
+- **Department Workload:** Active POs grouped by current responsible department
+- **Multi-shipment display:** POs with multiple or partial shipments expand into per-shipment rows
+- **VAT Chalan summary:** Recent local purchase chalans with approved/rejected/pending item counts
 
 ### Displayed Information per PO
 - PO Number, Requisition Number, Supplier Name
-- LC Number, Shipment Mode
-- Current status with color-coded badges
-- Step-by-step timeline showing completed, current, and pending steps
+- LC Number and item count
+- Current step with department color-coded badges
+- Progress bar and completed/total step count
+- Aging at the current step
+- Last updated date
+- Shipment number badge when the row represents a specific shipment
+
+### Detail Modal
+- PO summary with supplier, requisition, LC, BL, and department information
+- Route badge for Sea or Non-Sea workflow
+- Two-row visual workflow timeline with completed, current, and pending steps
+- Step timeline table showing received date, completed date, days held, and status
+- PO item table with ordered quantity, unit price, and total
+- Quick links to continue the current step or edit the PO
 
 ---
 
 ## Step 1: Requisition Upload (`01-requisition.php`)
 
-**Role:** Purchase Department
-**Purpose:** Bulk import requisitions from CSV file
+**Role:** Store/Warehouse Department (and Admin)
+**Purpose:** Bulk import requisitions from CSV or Oracle ERP TSV file
+
+> Note: `auth/config.php` grants Step 1 access to Store/Warehouse (role 6) and Admin, not Purchase. Purchase Department creates POs from those requisitions in Step 2 but does not have access to the upload page.
 
 ### How It Works
-1. User uploads a CSV file containing requisition data
-2. System parses CSV with 40 columns and maps them to database fields
-3. Creates **requisition headers** (`requisitions` table) grouped by Req No
+1. User uploads a CSV file or Oracle ERP TSV export containing requisition data
+2. System auto-detects CSV vs TSV delimiter and maps headers to database fields
+3. Creates **requisition headers** (`requisitions` table) grouped by Req No + Unit
 4. Creates **requisition detail** rows (`requisition_details` table) for each item
 5. Duplicate detection: skips records with same Req No + Item Code + PO No
-6. Bond balance warning: checks items against raw materials and warns if quantity exceeds balance (records are still saved)
+6. For Oracle TSV uploads, `Location` is treated as the requisition Unit and item Unit
+7. For Oracle TSV uploads, `Quantity` populates both `required_qty` and `ordered_qty` when no separate ordered quantity exists
+8. Bond balance warning: checks items against raw materials and warns if quantity exceeds balance (records are still saved)
 
 ### CSV Columns Imported
 | CSV Header | Database Column |
@@ -113,17 +133,36 @@
 | Invoice Qty | invoice_qty |
 | Invoice Amt | invoice_amount |
 
+### Oracle TSV Columns Imported
+| TSV Header | Database Column / Behavior |
+|-----------|----------------------------|
+| Requesting Org | department |
+| Number | req_no |
+| Line | sl_no |
+| Item | item_code |
+| Description | item_name |
+| Quantity | required_qty and ordered_qty |
+| UOM | pr_uom and po_uom |
+| Price | unit_price |
+| Amount | ordered_amount |
+| Requester | buyer |
+| Need-By | rr_apr_dt |
+| Qty Delivered | delivered_qty |
+| Location | supplier_site and requisition division_name/unit |
+| Order Number / Order Num | po_no |
+| Purchasing Org | order_buyer |
+| Contract Num | customer_po_no |
+| Category | category |
+
 ### Page Layout
-- **Left panel (400px):** Searchable list of requisition cards showing Req No, Department, Item Count, RR Date, Total Amount
-- **Right panel:** When a requisition is selected, shows header info + scrollable items table
-- Items table shows: Item Code, Item Name, PO No, PO Date, Supplier, Ordered Qty, Unit Price, Amount, LC Number, MRR Date, Gate Received, Delivered, Invoice No
-- Each item has **Edit** and **Delete** buttons
+- **Left panel:** Searchable list of requisition cards showing Req No, Department, Unit, Item Count, and RR Date
+- **Right panel:** When a requisition is selected, shows compact header info and a simplified items table
+- Items table shows only: Item Code, Item Name, Ordered Qty, Unit
+- TSV Unit is displayed from the file's `Location` column
 - Download CSV template link available
 
 ### Actions
-- **Upload Full CSV** - Bulk import with confirmation prompt
-- **Edit** individual item - Redirects to edit_01-requisition.php
-- **Delete** individual item - With confirmation prompt
+- **Upload CSV/TSV** - Bulk import with confirmation prompt
 - **Search** by Req No
 
 ---
@@ -134,22 +173,24 @@
 **Purpose:** Select items from one or multiple requisitions and create a Purchase Order
 
 ### How It Works
-1. User selects one or more requisitions from dropdown(s)
+1. User selects one or more requisitions by entering requisition numbers in searchable selector rows
 2. System displays all items from selected requisitions in a checkbox table
-3. User checks items to include, enters **Ordered Qty** and **Unit Price** per item
-4. User fills in PO details (PO Number, dates, supplier, etc.)
-5. System calculates totals automatically via JavaScript
-6. Creates PO in `purchase_orders` table and items in `po_items` table
+3. User can optionally import a PO CSV/TSV file; the page matches uploaded rows by item code and pre-fills matching items
+4. User checks items to include, enters or reviews **Ordered Qty** and **Unit Price** per item
+5. User selects **Bond** or **No Bond** for the PO route
+6. User fills in PO details (PO Number, dates, supplier, etc.)
+7. System calculates totals automatically via JavaScript
+8. Creates PO in `purchase_orders` table and items in `po_items` table
 
 ### Editable Fields (Form)
 | Field | Type | Required |
 |-------|------|----------|
-| Unit | Dropdown (from `units` table) | No |
-| Lien Bank | Dropdown (from `lien_banks` table, filtered by unit) | No |
+| Unit | Dropdown (from `division_info.division_name`) | No |
+| Bond Type | Card selector (`bond` / `no_bond`) | Yes |
 | PO/LC Amount | Number | No |
 | PO Number | Text | **Yes** |
 | PO Date | Date | No |
-| PO Approval Date | Date | No |
+| PO Approval Date | Date | **Yes** |
 | PI Number | Text | No |
 | PI Date | Date | No |
 | Supplier Name | Text | No |
@@ -162,22 +203,41 @@
 | Select (checkbox) | Checkbox |
 | Item Code | Read-only (from requisition) |
 | Item Name | Read-only (from requisition) |
+| HS Code | Dropdown from imported `hs_codes` reference only |
+| Declaration | Editable text, initially filled from selected HS code description |
 | Required Qty | Read-only |
 | Order Qty | Number input |
 | Unit Price | Number input |
 | Total Amount | Auto-calculated |
 
 ### Page Layout
-- **Section 1:** Multi-requisition selector with "Add Another Requisition" button
+- **Section 1:** Multi-requisition number search with "Add Another Requisition" button
 - **Recent POs list:** Searchable list of existing POs (clickable to edit)
 - **Section 2:** Items selection table with checkboxes
 - **Section 3:** PO/PI details form with grid layout
 - **Comment section** at bottom
 
 ### Actions
-- **Create PO** / **Update PO** - Save button
-- **Create New PO** - Reset form for new PO
-- **Next: Bond Processing** - Navigate to step 2.5 (shown after PO is saved)
+- **Import PO CSV/TSV** - Optional prefill helper; matches by item code and fills Order Qty, Unit Price, PO Number, Supplier, and Currency when available
+- **Create PO** / **Update PO** - Save button; submits immediately with no confirmation dialog
+- **Update PO Approval Date** - Available even after the PO has moved beyond Step 2; other PO fields remain locked
+- **Next: Bond Processing** - Navigate to step 2.5 when Bond is selected
+- If **No Bond** is selected, bond processing is skipped and downstream Store Receiving defaults to Non-Bond Store
+
+### Validation
+- **PO Number** and **PO Approval Date** are required — enforced at PHP level (not browser HTML5 `required`)
+- **Order Qty** has no upper limit — user can order more than the requisition's required qty
+- **HS Code** is required for Bond items and optional for No Bond items, including imported No Bond POs
+- At least one item must be checked with qty > 0
+- On success, a browser alert popup confirms "PO created successfully! (N items added from N requisition(s))"
+- On failure, a browser alert shows the exact error (missing PO number, no items selected, etc.)
+
+### Technical Notes
+- Form uses a hidden `save_po=1` field to trigger the PHP handler; the submit button is disabled after click to prevent double-submission but its `name` attribute is not relied on for POST detection
+- PO CSV/TSV import is browser-side only. It does not create or update a PO until the user reviews the matched rows and saves the form.
+- Writes to two tables: `purchase_orders` (header) and `po_items` (one row per selected item)
+- Does **not** affect `raw_materials.remaining_balance` — bond deduction only happens at Step 2.5
+- Deleting a Step 2 PO directly from the database (before Step 2.5 approval) has no impact on bond quantities
 
 ### Status Set: `in_progress`
 
@@ -207,6 +267,14 @@
 
 ### Status Set: `bond_approved`
 
+### Bond Quota Deduction
+- POs marked `bond_type = 'no_bond'` are filtered out of Bond Processing
+- PO item `hs_code` is matched against Bond Master `material_hs_codes`
+- Matching supports exact HS code, prefix, and first 4 digits; multiple HS codes separated by comma, line break, or `&` are handled
+- On first approval only, ordered quantity is deducted from matched `raw_materials.remaining_balance`
+- Matched raw material is stored on the PO item when `po_items.matched_rm_id` exists
+- A deduction row is written to `bond_transactions` when that table exists
+
 ---
 
 ## Step 3: Commercial Bank Submission (`03-commercial-bank-submission.php`)
@@ -215,7 +283,7 @@
 **Purpose:** Submit documents to bank and share draft LC with Purchase Department
 
 ### Prerequisites
-- PO must have `bond_status = 'approved'`
+- PO must have `bond_status = 'approved'`, or `bond_type = 'no_bond'`
 
 ### Read-Only Display
 - Requisition details (Req No, Department, PI Number, Supplier)
@@ -309,8 +377,8 @@
 | Finance Comment | Textarea | No |
 
 ### Logic
-- If money is "available" → status = `finance_cleared`
-- If money is "not available" → status = `finance_pending`
+- If money is "available" -> status = `finance_cleared`
+- If money is "not available" -> status = `finance_pending`
 
 ### Actions
 - **Save Finance Clearing** - Updates PO record
@@ -403,13 +471,15 @@
 
 ### Items Shipped Quantities
 - Per PO item, user enters **Shipped Qty** (stored in `shipment_items` table)
+- Each saved shipment is tracked in the `shipments` table with its own `shipment_number`, shipment mode, document numbers, invoice amount, and `current_step`
+- Partial shipments are supported; remaining ordered quantity can continue into later shipments
 - Bond balance warning if shipped qty exceeds raw material balance
 
 ### Actions
-- **Save Shipment** - Updates PO and creates shipment_items records
+- **Save Shipment** - Updates PO-level compatibility fields, creates/updates a `shipments` row, and creates `shipment_items` records
 - **Next step** depends on shipment mode:
-  - By Sea → Step 9.5 (Finance Amount) → Step 10a (Original Docs)
-  - Non-Sea → Step 9.5 (Finance Amount) → Step 10b (Endorsed Docs)
+  - By Sea -> Step 9.5 (Finance Amount) -> Step 10a (Original Docs)
+  - Non-Sea -> Step 9.5 (Finance Amount) -> Step 10b (Endorsed Docs)
 
 ### Status Set: `shipment_processed`
 
@@ -418,25 +488,31 @@
 ## Step 9.5: Finance Shipment Amount (`09-5-finance-amount.php`)
 
 **Role:** Finance Department
-**Purpose:** Record the financial amount associated with the shipment
+**Purpose:** Record and approve the financial amount associated with a specific shipment
 
 ### Prerequisites
-- PO must have shipment processed
+- Shipment must be saved in the `shipments` table with `current_step = 'shipment_saved'`
 
 ### Editable Fields
 | Field | Type | Required |
 |-------|------|----------|
 | Amount | Number | No |
 | Amount Date | Date | **Yes** |
+| Bank Name | Text | No |
+| Funds Available | Checkbox | Required to submit/advance when the column exists |
 | Remarks | Textarea | No |
 
 ### Storage
-- Data stored in separate `finance_shipment_amounts` table (not in purchase_orders)
+- Data stored in separate `finance_shipment_amounts` table by `po_id` and `shipment_id`
 - Uses `INSERT ... ON DUPLICATE KEY UPDATE` for upsert
 
 ### Actions
 - **Save Finance Amount** - Creates/updates record
-- **Next** depends on shipment mode
+- **Submit** - Advances the shipment to `current_step = 'finance_done'` only when funds are available
+- **Send Back** - Returns the shipment to `current_step = 'shipment_saved'`
+- **Next** depends on shipment mode:
+  - By Sea -> Step 10a (Original Docs)
+  - Non-Sea -> Step 10b (Endorsed Docs)
 
 ### Status Set: `finance_amount_recorded`
 
@@ -448,7 +524,7 @@
 **Purpose:** Record original document receiving and sharing to logistics (for By Sea shipments)
 
 ### Prerequisites
-- PO must have finance shipment amount recorded (`finance_shipment_amounts.amount_date` must exist)
+- Selected shipment must have `current_step = 'finance_done'`
 - If not, redirects to Step 9.5
 
 ### Editable Fields
@@ -461,6 +537,7 @@
 
 ### Actions
 - **Save** - Updates PO record
+- **Submit** - Sets the selected shipment to `current_step = 'docs_original_shared'`
 - **Next: CNF Agent** - Navigate to step 11
 
 ### Status Set: `docs_received`
@@ -474,7 +551,8 @@
 
 ### Prerequisites
 - Shipment mode must be `by_road`, `by_air`, `from_epz`, or `from_local_warehouse`
-- Must have truck receipt number or airway bill number set
+- Selected shipment must have `current_step = 'finance_done'`
+- Must have truck receipt number or airway bill number set when required by mode
 
 ### Editable Fields
 | Field | Type | Required |
@@ -485,6 +563,7 @@
 
 ### Actions
 - **Save** - Updates PO record
+- **Submit** - Sets the selected shipment to `current_step = 'docs_endorsed_shared'`
 - **Next: Bond Department** - Navigate to step 14 (skips steps 11-12)
 
 ### Status Set: `endorsed_docs_received`
@@ -532,11 +611,13 @@
 | Port Demurrage Amount | Number | No |
 | Container Demurrage Amount | Number | No |
 | Logistics Remarks | Textarea | No |
+| Assessment HS Code | Per-item dropdown from `hs_codes`; inline creation is available | No, only if different from declared HS code |
 
 ### Important Logic
 - System calculates **days elapsed** since container landing
-- If container is loaded **within 4 days** → goes directly to Step 13 (Truck Loading)
-- If container stays **beyond 4 days** → triggers Bond Department (Step 14) and Finance BTMA (Step 15) before truck loading
+- If container is loaded **within 4 days** -> goes directly to Step 13 (Truck Loading)
+- If container stays **beyond 4 days** -> triggers Bond Department (Step 14) and Finance BTMA (Step 15) before truck loading
+- Assessment HS codes are stored per PO item in `po_items.assessment_hs_code`; blank means the declared PO HS code still applies
 
 ### Actions
 - **Save Logistics Details** - Updates PO record
@@ -592,8 +673,8 @@
 | BTMA Finance Remarks | Textarea | No |
 
 ### Logic
-- If money "available" → routes to Step 13 (Truck Loading)
-- If money "not available" → stays pending
+- If money "available" -> routes to Step 13 (Truck Loading)
+- If money "not available" -> stays pending
 
 ### Actions
 - **Save Finance Details** - Updates PO record
@@ -638,16 +719,25 @@
 **Role:** Store/Warehouse Department
 **Purpose:** Record product receiving at store, supports full and partial receiving
 
+> Sidebar label may show this as **18. Store Receiving**. The implementation file remains `16-store-receiving.php`.
+
 ### Prerequisites
 - PO must have truck loading completed
 
 ### Editable Fields
 | Field | Type | Required |
 |-------|------|----------|
-| Store Name | Text | No |
+| Store Name | Bond / Non-Bond card selector | Yes |
 | Product Receiving Date | Date | No |
 | Store Remarks | Textarea | No |
 | Received Qty (per item) | Number per PO item | No |
+
+### Store Selection Auto-Fill
+- Store Receiving reads the saved PO `bond_type`
+- `bond_type = 'bond'` auto-selects **Bond Store**
+- `bond_type = 'no_bond'` auto-selects **Non-Bond Store**
+- If `store_name` was already manually saved on the PO, that saved value is kept
+- Submit fallback also saves the correct store from `bond_type` if no store value is posted
 
 ### Receiving Status Logic
 - Compares **total received qty** against **total ordered qty**
@@ -667,19 +757,45 @@
 
 ---
 
+## Local Purchase VAT Chalan (`local-purchase-chalan.php`, `local-purchase-bond.php`)
+
+**Roles:** Purchase Department for chalan entry, Bond Department for bond review
+**Purpose:** Record local purchase VAT chalans and approve/reject item-level bond deductions
+
+### How It Works
+1. Purchase enters a VAT chalan with one or more raw material items and quantities
+2. Bond department reviews pending chalan items
+3. Items can be linked to raw materials manually when auto-match is unavailable
+4. Approval deducts the item quantity from `raw_materials.remaining_balance`
+5. Rejection marks the item without deduction
+6. Parent chalan status updates to `pending`, `partially_processed`, or `completed`
+
+### Live Schema Safety
+- `local-purchase-bond.php` validates/creates required `vat_chalans` and `vat_chalan_items` structures before use
+- Optional structures are checked before querying:
+  - `material_hs_codes`
+  - `master_items`
+  - `vat_chalan_items.matched_rm_id`
+- If optional HS-code tables are unavailable, the page falls back to raw material name matching and still loads
+
+---
+
 ## Database Tables
 
 ### Core Tables
 | Table | Purpose |
 |-------|---------|
-| `requisitions` | Requisition headers (req_no, department, buyer) |
-| `requisition_details` | Line items from CSV upload |
-| `purchase_orders` | Main PO table with ALL workflow fields |
+| `requisitions` | Requisition headers (req_no, department, buyer, division_name/unit) |
+| `requisition_details` | Line items from CSV/TSV upload |
+| `purchase_orders` | Main PO table with ALL workflow fields, including `bond_type` |
 | `po_items` | Items selected for each PO |
-| `shipment_items` | Shipped quantities per PO item |
+| `shipments` | Per-shipment tracking rows with shipment number, mode, document fields, invoice amount, and current step |
+| `shipment_items` | Shipped quantities per shipment and PO item |
 | `received_items` | Received quantities per PO item |
-| `finance_shipment_amounts` | Finance amount per PO (separate table) |
+| `finance_shipment_amounts` | Finance amount per shipment (separate table) |
 | `raw_materials` | Bond raw materials with HS codes and balances |
+| `vat_chalans` | Local purchase VAT chalan headers |
+| `vat_chalan_items` | Local purchase VAT chalan items and bond review status |
 
 ### Reference Tables
 | Table | Purpose |
@@ -688,6 +804,226 @@
 | `lien_banks` | Lien banks for LC |
 | `unit_lien_banks` | Mapping between units and banks |
 | `users` | System users with role assignments |
+| `hs_codes` | HS code reference with item descriptions imported from `HS CODE.xlsx`; lookup page is read-only, while selected workflow pages can add missing codes inline |
+| `division_info` | Read-only unit/division reference imported from `unit.sql` |
+| `material_hs_codes` | Optional HS code mapping table for raw materials |
+| `master_items` | Optional item code to HS code mapping table |
+
+---
+
+## HS Code Reference (`hs-codes.php`)
+
+**Role:** All logged-in users
+**Purpose:** Read-only lookup section for item descriptions and H.S. codes
+
+### Storage
+- Data stored in separate `hs_codes` table
+- Initial data imported from `HS CODE.xlsx`
+- Repeated H.S. codes are allowed when descriptions differ
+
+### Display
+- Search by H.S. code, description, or remarks
+- Paginated list showing SL, Description of Goods, H.S. Code, and Remarks
+- No create or edit actions are shown on this lookup page
+- Step 2 PO item entry and Step 12 Logistics Coordination can add a missing HS code/declaration inline when needed
+
+---
+
+## Units Reference (`units-reference.php`)
+
+**Role:** All logged-in users
+**Purpose:** Lookup and manage unit/division information
+
+### Storage
+- Data stored in separate `division_info` table
+- Initial data imported from `unit.sql`
+
+### Display
+- Search by unit short name, full name, address, or location
+- Paginated list showing ID, Unit, Full Name, Address, and Location
+- Create and edit actions are available from the same page
+
+---
+
+## Current Implementation Notes
+
+### Requisition Upload Format
+
+- Oracle-style requisition uploads use TSV format
+- The required header structure must stay in order from `Requesting Org` through `Contract Num`
+- Extra columns after `Contract Num` are allowed and ignored
+- `Number` is the requisition number
+- Requisition rows are grouped by `req_no + Location`
+- Different uploaded files may contain many different requisition numbers, but the header structure must stay consistent
+- Oracle TSV duplicate checking now keeps separate rows by `Line` (`sl_no`) when the same item appears multiple times in the same requisition
+- `Category` from Oracle TSV is now stored in `requisition_details.category`
+
+### How Requisitions Are Added Now
+
+Current requisition upload behavior:
+
+1. The uploader accepts CSV or Oracle-style TSV files.
+2. For Oracle TSV, the header must match the standard structure from `Requesting Org` through `Contract Num`.
+3. Each row is read as one requisition item line.
+4. Requisition headers are created or reused using:
+   `req_no + Location`
+5. For Oracle TSV, `Location` is treated as the requisition unit/division.
+6. Requisition detail rows are then inserted into `requisition_details`.
+
+Current Oracle TSV field handling:
+
+- `Requesting Org` -> `department`
+- `Number` -> `req_no`
+- `Line` -> `sl_no`
+- `Item` -> `item_code`
+- `Description` -> `item_name`
+- `Category` -> `category`
+- `Quantity` -> `required_qty` and fallback `ordered_qty`
+- `UOM` -> `pr_uom` and fallback `po_uom`
+- `Price` -> `unit_price`
+- `Amount` -> `ordered_amount`
+- `Requester` -> `buyer`
+- `Need-By` -> `rr_apr_dt`
+- `Qty Delivered` -> `delivered_qty`
+- `Location` -> requisition division/unit and `supplier_site`
+- `Order Number` -> `po_no`
+- `Purchasing Org` -> `order_buyer`
+- `Contract Num` -> `customer_po_no`
+- `Rev` -> currently not stored
+
+Current duplicate behavior:
+
+- CSV uploads still use the older duplicate rule based on requisition, item, and PO
+- Oracle TSV uploads keep separate repeated item rows when `Line` is different
+- For Oracle TSV, the effective duplicate check is:
+  `requisition_id + item_code + po_no + sl_no`
+
+### Live Deployment Note
+
+For live deployment, the requisition upload update may require this database column:
+
+```sql
+ALTER TABLE requisition_details
+ADD COLUMN category VARCHAR(255) NULL AFTER item_name;
+```
+
+Notes:
+
+- local code can auto-add this column when `01-requisition.php` runs
+- live will only auto-add it if the database user has `ALTER TABLE` permission
+- if live schema-change permission is restricted, run the SQL manually before deployment
+
+For the PO item Bond org-unit matching update, live also requires this database column:
+
+```sql
+ALTER TABLE po_items
+ADD COLUMN bond_unit_name VARCHAR(100) NULL AFTER uom;
+```
+
+Notes:
+
+- this column is not auto-created by `02-purchase-pi-po.php` or `2.5-bond-processing.php`
+- if `po_items.bond_unit_name` is missing on live, the page will not work correctly for the new org-unit-based Bond matching flow
+- run the SQL manually on live before deploying this feature
+
+### Bond HS Code Matching
+
+The system currently works with two HS-code sources:
+
+- PO HS code from the PO item
+- Bond HS code from `material_hs_codes` linked to a parent raw material
+
+Matching rule:
+
+- the PO item HS code is matched against bond HS codes
+- if a match is found, the PO item is linked to the parent raw material record
+- quantity deduction is applied to the parent `raw_materials.remaining_balance`
+
+### Shared Bond Balance Rule
+
+- one raw material may contain multiple bond HS codes
+- those HS codes do not have separate balances
+- all of them share one total prapota quantity and one remaining balance
+- if any one of those HS codes is used, the same shared remaining balance must be reduced
+
+Example:
+
+- Raw material has HS codes `4804.11.00`, `4804.31.00`, `4804.41.00`
+- Shared remaining balance is `1000`
+- Using `4804.11.00` for `200` reduces balance to `800`
+- Later using `4804.31.00` for `100` reduces the same balance to `700`
+
+### Matching Behavior Implemented In Code
+
+- Bond approval in `2.5-bond-processing.php` deducts from the parent raw material
+- Local purchase bond approval in `local-purchase-bond.php` deducts from the parent raw material
+- Shipment IM7 warning logic in `09-shipment.php` now follows the same raw-material matching rule
+- When `matched_rm_id` exists, that linked raw material is used first
+- If no manual link exists, the system falls back to HS-code matching
+- HS codes are matching keys only; quantity ownership stays with the parent raw material
+
+### Bond Master Import Status
+
+- `bond_items_new.xlsx` contains far more bond items than are currently present in `raw_materials`
+- At the time of review, the database contained only `39` raw material rows
+- The current `bond_master.php` upload flow only accepts CSV, not XLSX directly
+- The workbook therefore needs a proper import path if all bond items are to be loaded from the Excel file
+
+---
+
+## Dashboard PDF Export (`dashboard_export.php`, `export_dashboard_pdf.cjs`)
+
+**Role:** Automated / external script (token-protected, no browser login required)
+**Purpose:** Save the dashboard print view as a PDF file for email attachment or archiving
+
+### How It Works
+1. `export_dashboard_pdf.cjs` launches a headless browser, loads `dashboard_export.php` with a secret token, and captures the page as a PDF.
+2. `dashboard_export.php` validates `DASHBOARD_EXPORT_TOKEN` from `.env.local` before rendering; it is not accessible without the token.
+3. The PDF is written to `E:\xampp\htdocs\email\data\import-order-dashboard-YYYY-MM-DD.pdf` by default.
+4. The mail script at `E:\xampp\htdocs\email\luaak.php` can attach the saved PDF from that directory.
+
+### Run
+```powershell
+npm run export:dashboard-pdf
+```
+
+### Optional Arguments
+```powershell
+node export_dashboard_pdf.cjs --req-unit NTTML
+node export_dashboard_pdf.cjs --status all
+node export_dashboard_pdf.cjs --output "E:\xampp\htdocs\email\data\custom-name.pdf"
+```
+
+> This does not affect the existing **Download PDF** button inside the dashboard browser UI.
+
+---
+
+## Admin User Access (`admin-user-access.php`)
+
+**Role:** Admin only
+**Purpose:** Manage system users — create, edit, deactivate accounts and assign roles
+
+### Features
+- List all users with role badges
+- Create new user (username, password, role, department)
+- Edit existing user (change role, reset password, toggle active status)
+
+---
+
+## Master Data Management (`master_data/index.php`, `master_data/items.php`)
+
+**Role:** Admin, Purchase, Bond (varies by page)
+**Purpose:** Manage reference data used across workflow steps
+
+### `master_data/index.php`
+- Accessible to all roles (shown in sidebar for all)
+- Landing page linking to available master data sections
+
+### `master_data/items.php`
+- Accessible to Admin, Purchase, and Bond roles
+- Manage the `master_items` table — item code to HS code mapping
+- Used as an optional lookup source during bond matching and VAT chalan review
+- If the table is missing, pages that reference it fall back gracefully
 
 ---
 
@@ -706,11 +1042,13 @@
 ## Workflow Summary Diagram
 
 ```
-[1. Requisition CSV Upload]
+[1. Requisition CSV/TSV Upload]
          |
 [2. Purchase PI/PO Creation]
          |
-[2.5 Bond Processing & Approval]
+[Bond? yes -> 2.5 Bond Processing & Approval]
+         |
+[Bond? no  -> skip 2.5]
          |
 [3. Commercial Bank Submission]
          |
@@ -745,12 +1083,12 @@
                |
        [13. Truck Loading]
                |
-       [16. Store Receiving]
+       [16/18. Store Receiving]
               ===
           COMPLETED
 ```
 
 ---
 
-*Document generated on: February 9, 2026*
+*Last updated on: June 22, 2026 (Step 2 form behavior documented)*
 *System: Import Order Tracking v1.0*

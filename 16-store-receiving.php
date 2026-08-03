@@ -9,18 +9,80 @@ requirePageAccess(__FILE__);
 $conn = getDBConnection();
 $message = '';
 $messageType = '';
+$user = getCurrentUser();
+
+function columnExists($conn, $table, $column) {
+    $table = $conn->real_escape_string($table);
+    $column = $conn->real_escape_string($column);
+    $res = $conn->query("SHOW COLUMNS FROM `$table` LIKE '$column'");
+    return $res && $res->num_rows > 0;
+}
+
+function getAssignedUserDivision($conn, $user) {
+    if (!empty($user['id']) && columnExists($conn, 'users', 'division_name')) {
+        $userId = intval($user['id']);
+        $res = $conn->query("SELECT division_name FROM users WHERE id = $userId LIMIT 1");
+        if ($res && $row = $res->fetch_assoc()) {
+            $division = trim($row['division_name'] ?? '');
+            if ($division !== '') {
+                return $division;
+            }
+        }
+    }
+    return '';
+}
+
+$isAdminUser = intval($user['role_id'] ?? 0) === 1;
+$assignedDivision = $isAdminUser ? '' : getAssignedUserDivision($conn, $user);
+$hasAssignedDivision = $assignedDivision !== '';
+$unitVisibilitySql = '';
+if ($isAdminUser) {
+    $unitVisibilitySql = '';
+} elseif ($hasAssignedDivision) {
+    $assignedDivisionEsc = $conn->real_escape_string($assignedDivision);
+    $unitVisibilitySql = " AND COALESCE(NULLIF(TRIM(r.division_name), ''), 'NTTML') = '$assignedDivisionEsc'";
+} else {
+    $unitVisibilitySql = " AND 1 = 0";
+}
 
 
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $shipment_id = intval($_POST['shipment_id'] ?? 0);
     $store_name = trim($_POST['store_name'] ?? '');
     $product_receiving_date = !empty($_POST['product_receiving_date']) ? $_POST['product_receiving_date'] : null;
     $store_remarks = trim($_POST['store_remarks'] ?? '');
     $received_items = $_POST['received_qty'] ?? [];
 
+    $poAccessAllowed = false;
     if ($po_id > 0) {
+        $poAccessResult = $conn->query("
+            SELECT po.id, COALESCE(NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_division
+            FROM purchase_orders po
+            LEFT JOIN requisitions r ON po.requisition_id = r.id
+            WHERE po.id = $po_id
+            LIMIT 1
+        ");
+        if ($poAccessResult && $poAccessRow = $poAccessResult->fetch_assoc()) {
+            $poDivision = trim($poAccessRow['req_division'] ?? '');
+            if ($isAdminUser) {
+                $poAccessAllowed = true;
+            } elseif ($hasAssignedDivision) {
+                $poAccessAllowed = (strcasecmp($poDivision, $assignedDivision) === 0);
+            }
+        }
+    }
+
+    if ($po_id > 0 && $poAccessAllowed) {
+        if ($store_name === '') {
+            $bondTypeRes = $conn->query("SELECT bond_type FROM purchase_orders WHERE id = $po_id LIMIT 1");
+            if ($bondTypeRes && $bondTypeRow = $bondTypeRes->fetch_assoc()) {
+                $store_name = (($bondTypeRow['bond_type'] ?? 'bond') === 'no_bond') ? 'non_bond' : 'bond';
+            }
+        }
+
         // Calculate total ordered, shipped and received
         $totalOrdered = 0;
         $totalShipped = 0;
@@ -60,17 +122,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
             $receiving_status = 'completed';
             $status = 'completed';
         }
-        
+
         $stmt = $conn->prepare("UPDATE purchase_orders SET
             store_name = ?, product_receiving_date = ?, store_remarks = ?,
-            receiving_status = ?, status = ?, updated_at = NOW() WHERE id = ?");
-        $stmt->bind_param("sssssi", $store_name, $product_receiving_date, $store_remarks, $receiving_status, $status, $po_id);
+            receiving_status = ?, updated_at = NOW() WHERE id = ?");
+        $stmt->bind_param("ssssi", $store_name, $product_receiving_date, $store_remarks, $receiving_status, $po_id);
         $stmt->execute();
         $stmt->close();
 
-        // Advance shipment workflow step
-        if ($shipment_id > 0) {
-            $conn->query("UPDATE shipments SET current_step = 'received' WHERE id = $shipment_id");
+        if ($action === 'submit') {
+            $conn->query("UPDATE purchase_orders SET status='$status', updated_at=NOW() WHERE id=$po_id");
+            // Advance shipment workflow step
+            if ($shipment_id > 0) {
+                $conn->query("UPDATE shipments SET current_step = 'received' WHERE id = $shipment_id");
+            }
         }
 
         if ($receiving_status == 'completed') {
@@ -79,6 +144,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
             $message = '⚠️ Partial receiving saved. Remaining items pending.';
         }
         $messageType = 'success';
+    } elseif ($po_id > 0) {
+        $message = 'Access denied: you can only receive shipments for your assigned unit.';
+        $messageType = 'error';
     }
 }
 
@@ -93,29 +161,31 @@ $totalReceived = 0;
 
 $totalOrdered = 0;
 if ($selectedPoId > 0) {
-    $poResult = $conn->query("SELECT po.*, r.req_no, r.department FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId");
+    $poResult = $conn->query("SELECT po.*, r.req_no, r.department FROM purchase_orders po LEFT JOIN requisitions r ON po.requisition_id = r.id WHERE po.id = $selectedPoId $unitVisibilitySql");
     if ($poResult) $selectedPO = $poResult->fetch_assoc();
 
-    // Fetch selected shipment
-    if ($selectedShipmentId > 0) {
-        $shipRes = $conn->query("SELECT * FROM shipments WHERE id = $selectedShipmentId AND po_id = $selectedPoId");
-        if ($shipRes) $selectedShipment = $shipRes->fetch_assoc();
-    }
-
-    $itemsResult = $conn->query("SELECT pi.*, si.shipped_qty FROM po_items pi LEFT JOIN shipment_items si ON pi.id = si.po_item_id AND si.shipment_id = $selectedShipmentId WHERE pi.po_id = $selectedPoId");
-    if ($itemsResult) {
-        while ($item = $itemsResult->fetch_assoc()) {
-            $poItems[] = $item;
-            $totalOrdered += floatval($item['ordered_qty'] ?? 0);
-            $totalShipped += floatval($item['shipped_qty'] ?? 0);
+    if ($selectedPO) {
+        // Fetch selected shipment
+        if ($selectedShipmentId > 0) {
+            $shipRes = $conn->query("SELECT * FROM shipments WHERE id = $selectedShipmentId AND po_id = $selectedPoId");
+            if ($shipRes) $selectedShipment = $shipRes->fetch_assoc();
         }
-    }
 
-    $receivedResult = $conn->query("SELECT po_item_id, SUM(received_qty) as received_qty FROM received_items WHERE po_id = $selectedPoId GROUP BY po_item_id");
-    if ($receivedResult) {
-        while ($r = $receivedResult->fetch_assoc()) {
-            $receivedItems[$r['po_item_id']] = floatval($r['received_qty']);
-            $totalReceived += floatval($r['received_qty']);
+        $itemsResult = $conn->query("SELECT pi.*, si.shipped_qty FROM po_items pi LEFT JOIN shipment_items si ON pi.id = si.po_item_id AND si.shipment_id = $selectedShipmentId WHERE pi.po_id = $selectedPoId");
+        if ($itemsResult) {
+            while ($item = $itemsResult->fetch_assoc()) {
+                $poItems[] = $item;
+                $totalOrdered += floatval($item['ordered_qty'] ?? 0);
+                $totalShipped += floatval($item['shipped_qty'] ?? 0);
+            }
+        }
+
+        $receivedResult = $conn->query("SELECT po_item_id, SUM(received_qty) as received_qty FROM received_items WHERE po_id = $selectedPoId GROUP BY po_item_id");
+        if ($receivedResult) {
+            while ($r = $receivedResult->fetch_assoc()) {
+                $receivedItems[$r['po_item_id']] = floatval($r['received_qty']);
+                $totalReceived += floatval($r['received_qty']);
+            }
         }
     }
 }
@@ -124,7 +194,7 @@ if ($selectedPoId > 0) {
 $pendingShipments = [];
 $pendingResult = $conn->query("
     SELECT s.*, po.po_no, po.supplier_name, po.bl_number, po.lc_number,
-           po.container_type, po.truck_load_date, po.store_name,
+           po.container_type, po.truck_load_date, po.store_name, po.bond_type,
            po.payment_type, po.lc_type, po.lc_deferred_days,
            r.req_no, r.department,
            COALESCE((SELECT SUM(ordered_qty) FROM po_items WHERE po_id = po.id), 0) as total_ordered,
@@ -133,7 +203,7 @@ $pendingResult = $conn->query("
     FROM shipments s
     JOIN purchase_orders po ON s.po_id = po.id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
-    WHERE s.current_step = 'truck_loaded'
+    WHERE s.current_step = 'truck_loaded' $unitVisibilitySql
     ORDER BY s.updated_at DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingShipments[] = $row; } }
@@ -210,6 +280,7 @@ $conn->close();
                         $shipStatus = 'completed';
                     }
                 ?>
+                <?php $shipStoreName = $ship['store_name'] ?: (($ship['bond_type'] ?? 'bond') === 'no_bond' ? 'non_bond' : 'bond'); ?>
                 <div class="po-card <?php echo ($selectedShipmentId == $ship['id']) ? 'active' : ''; ?>" onclick="location.href='16-store-receiving.php?po_id=<?php echo $ship['po_id']; ?>&shipment_id=<?php echo $ship['id']; ?>'">
                     <h4><?php echo htmlspecialchars($ship['po_no']); ?> - Shipment <?php echo intval($ship['shipment_number']); ?>
                         <?php if ($shipStatus == 'completed'): ?>
@@ -221,9 +292,9 @@ $conn->close();
                         <?php endif; ?>
                     </h4>
                     <p>
-                        <?php if ($ship['store_name'] == 'bond'): ?>
+                        <?php if ($shipStoreName == 'bond'): ?>
                             <span class="badge-bond">Bond Store</span>
-                        <?php elseif ($ship['store_name'] == 'non_bond'): ?>
+                        <?php elseif ($shipStoreName == 'non_bond'): ?>
                             <span class="badge-nonbond">Non-Bond Store</span>
                         <?php endif; ?>
                     </p>
@@ -236,6 +307,8 @@ $conn->close();
 
             <div>
                 <?php if ($selectedPO && $selectedShipment):
+                    $defaultStoreName = (($selectedPO['bond_type'] ?? 'bond') === 'no_bond') ? 'non_bond' : 'bond';
+                    $selectedStoreName = $selectedPO['store_name'] ?: $defaultStoreName;
                     // Calculate actual receiving status based on quantities vs ORDERED
                     $allShippedReceived = ($totalReceived >= $totalShipped && $totalShipped > 0);
                     if ($totalReceived == 0) {
@@ -281,6 +354,9 @@ $conn->close();
                             if ($lt) echo ' (' . ucfirst($lt) . ')';
                             if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
                         ?></span></div>
+                        <?php if (!empty($selectedShipment['invoice_amount']) && floatval($selectedShipment['invoice_amount']) > 0): ?>
+                        <div class="detail-item"><label>Invoice Amount</label><span style="color: #27ae60; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedShipment['invoice_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
                     </div>
 
                     <form method="POST">
@@ -291,14 +367,14 @@ $conn->close();
                             <h4>🏪 Store Selection</h4>
                             
                             <div class="store-cards">
-                                <label class="store-card <?php echo ($selectedPO['store_name'] ?? '') == 'non_bond' ? 'selected' : ''; ?>">
-                                    <input type="radio" name="store_name" value="non_bond" <?php echo ($selectedPO['store_name'] ?? '') == 'non_bond' ? 'checked' : ''; ?> required>
+                                <label class="store-card <?php echo $selectedStoreName == 'non_bond' ? 'selected' : ''; ?>">
+                                    <input type="radio" name="store_name" value="non_bond" <?php echo $selectedStoreName == 'non_bond' ? 'checked' : ''; ?> required>
                                     <h4 style="color: #3498db;">🏠 Non-Bond Store</h4>
                                     <p style="font-size: 12px; color: #7f8c8d;">Regular warehouse storage</p>
                                 </label>
                                 
-                                <label class="store-card <?php echo ($selectedPO['store_name'] ?? '') == 'bond' ? 'selected' : ''; ?>">
-                                    <input type="radio" name="store_name" value="bond" <?php echo ($selectedPO['store_name'] ?? '') == 'bond' ? 'checked' : ''; ?>>
+                                <label class="store-card <?php echo $selectedStoreName == 'bond' ? 'selected' : ''; ?>">
+                                    <input type="radio" name="store_name" value="bond" <?php echo $selectedStoreName == 'bond' ? 'checked' : ''; ?>>
                                     <h4 style="color: #9b59b6;">🏛️ Bond Store</h4>
                                     <p style="font-size: 12px; color: #7f8c8d;">Bonded warehouse storage</p>
                                 </label>
@@ -360,9 +436,9 @@ $conn->close();
                         </div>
                         
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
-                            <button type="submit" name="save_data" class="btn btn-success">
-                                <?php echo $calculatedStatus == 'completed' ? '🔄 Update Receiving' : '💾 Save Receiving'; ?>
-                            </button>
+                            <input type="hidden" name="save_data" value="1">
+                            <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                            <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                             <a href="dashboard.php" class="btn btn-primary">Back to Dashboard</a>
                         </div>
                         

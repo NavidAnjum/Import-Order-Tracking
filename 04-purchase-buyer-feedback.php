@@ -16,19 +16,22 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_feedback'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $buyer_feedback_date = !empty($_POST['buyer_feedback_date']) ? $_POST['buyer_feedback_date'] : null;
     $buyer_feedback_remarks = trim($_POST['buyer_feedback_remarks'] ?? '');
-    
+
     if ($po_id > 0) {
-        $stmt = $conn->prepare("UPDATE purchase_orders SET 
+        $stmt = $conn->prepare("UPDATE purchase_orders SET
             buyer_feedback_date = ?, buyer_feedback_remarks = ?,
-            status = 'buyer_feedback_received',
             updated_at = NOW() WHERE id = ?");
         $stmt->bind_param("ssi", $buyer_feedback_date, $buyer_feedback_remarks, $po_id);
-        
+
         if ($stmt->execute()) {
             $message = 'Buyer feedback saved successfully!';
             $messageType = 'success';
+            if ($action === 'submit') {
+                $conn->query("UPDATE purchase_orders SET status='buyer_feedback_received', updated_at=NOW() WHERE id=$po_id");
+            }
         } else {
             $message = 'Error: ' . $stmt->error;
             $messageType = 'error';
@@ -184,7 +187,7 @@ $conn->close();
                             <p><strong>Req:</strong> <?php echo htmlspecialchars($po['req_no']); ?></p>
                             <p><strong>Buyer:</strong> <?php echo htmlspecialchars($po['buyer'] ?? 'N/A'); ?></p>
                             <p><strong>Bank Submitted:</strong> <?php echo $po['bank_submission_date'] ? date('d-m-Y', strtotime($po['bank_submission_date'])) : 'N/A'; ?></p>
-                            <p><strong>Amount:</strong> ৳<?php echo number_format($po['total_amount'] ?? 0, 2); ?></p>
+                            <p><strong>Amount:</strong> <?php echo formatCurrency($po['total_amount'] ?? 0, $po['currency'] ?? 'BDT'); ?></p>
                         </div>
                     </div>
                     <?php endforeach; ?>
@@ -318,15 +321,15 @@ $conn->close();
                                 <td><code><?php echo htmlspecialchars($item['item_code']); ?></code></td>
                                 <td><?php echo htmlspecialchars($item['item_name']); ?></td>
                                 <td style="text-align: right;"><?php echo number_format($item['ordered_qty'], 2); ?></td>
-                                <td style="text-align: right;">৳<?php echo number_format($item['unit_price'], 2); ?></td>
-                                <td style="text-align: right; font-weight: 600;">৳<?php echo number_format($item['total_amount'], 2); ?></td>
+                                <td style="text-align: right;"><?php echo formatCurrency($item['unit_price'], $selectedPO['currency'] ?? 'BDT'); ?></td>
+                                <td style="text-align: right; font-weight: 600;"><?php echo formatCurrency($item['total_amount'], $selectedPO['currency'] ?? 'BDT'); ?></td>
                             </tr>
                             <?php endforeach; ?>
                         </tbody>
                         <tfoot>
                             <tr style="background: #2c3e50; color: white;">
                                 <td colspan="4" style="text-align: right; font-weight: 600;">Grand Total:</td>
-                                <td style="text-align: right; font-weight: 600;">৳<?php echo number_format($grandTotal, 2); ?></td>
+                                <td style="text-align: right; font-weight: 600;"><?php echo formatCurrency($grandTotal, $selectedPO['currency'] ?? 'BDT'); ?></td>
                             </tr>
                         </tfoot>
                     </table>
@@ -352,9 +355,9 @@ $conn->close();
                             </div>
                             
                             <div style="display: flex; gap: 15px; margin-top: 15px;">
-                                <button type="submit" name="save_feedback" class="btn btn-success">
-                                    💾 Save Buyer Feedback
-                                </button>
+                                <input type="hidden" name="save_feedback" value="1">
+                                <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                                <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                                 <?php if ($selectedPO['buyer_feedback_date']): ?>
                                 <a href="05-commercial-feedback-submission.php?po_id=<?php echo $selectedPoId; ?>" class="btn btn-primary" style="text-decoration: none;">
                                     Next: Commercial Feedback →

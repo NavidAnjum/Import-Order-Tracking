@@ -13,6 +13,7 @@ $messageType = '';
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
     $po_id = intval($_POST['po_id'] ?? 0);
+    $action = trim($_POST['action'] ?? 'submit');
     $shipment_id = intval($_POST['shipment_id'] ?? 0);
     $truck_load_date = !empty($_POST['truck_load_date']) ? $_POST['truck_load_date'] : null;
     $transport_agency = trim($_POST['transport_agency'] ?? '');
@@ -25,14 +26,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_data'])) {
         $stmt = $conn->prepare("UPDATE purchase_orders SET
             truck_load_date = ?, transport_agency = ?, assessment_date = ?,
             delivery_date = ?, no_of_trucks = ?, truck_loading_comment = ?,
-            status = 'truck_loaded', updated_at = NOW() WHERE id = ?");
+            updated_at = NOW() WHERE id = ?");
         $stmt->bind_param("ssssisi", $truck_load_date, $transport_agency, $assessment_date, $delivery_date, $no_of_trucks, $truck_loading_comment, $po_id);
         if ($stmt->execute()) {
-            if ($shipment_id > 0) {
-                $conn->query("UPDATE shipments SET current_step = 'truck_loaded' WHERE id = $shipment_id");
-            }
-            $message = 'Truck loading saved! Ready for Store Receiving.';
+            $message = 'Truck loading saved!';
             $messageType = 'success';
+            if ($action === 'submit') {
+                $conn->query("UPDATE purchase_orders SET status='truck_loaded', updated_at=NOW() WHERE id=$po_id");
+                if ($shipment_id > 0) {
+                    $conn->query("UPDATE shipments SET current_step = 'truck_loaded' WHERE id = $shipment_id");
+                }
+                $message = 'Truck loading saved! Ready for Store Receiving.';
+            }
         }
         $stmt->close();
     }
@@ -68,6 +73,7 @@ $pendingResult = $conn->query("
     JOIN purchase_orders po ON s.po_id = po.id
     LEFT JOIN requisitions r ON po.requisition_id = r.id
     WHERE s.current_step = 'btma_done'
+    AND (po.import_type IS NULL OR po.import_type != 'local')
     ORDER BY s.updated_at DESC
 ");
 if ($pendingResult) { while ($row = $pendingResult->fetch_assoc()) { $pendingShipments[] = $row; } }
@@ -198,6 +204,9 @@ $conn->close();
                             if ($lt) echo ' (' . ucfirst($lt) . ')';
                             if ($lt == 'deferred' && !empty($selectedPO['lc_deferred_days'])) echo ' - ' . $selectedPO['lc_deferred_days'] . ' days';
                         ?></span></div>
+                        <?php if (!empty($selectedShipment['invoice_amount']) && floatval($selectedShipment['invoice_amount']) > 0): ?>
+                        <div class="detail-item"><label>Invoice Amount</label><span style="color: #27ae60; font-size: 16px; font-weight: 700;"><?php echo formatCurrency($selectedShipment['invoice_amount'], $selectedPO['currency'] ?? 'BDT'); ?></span></div>
+                        <?php endif; ?>
                     </div>
 
                     <form method="POST">
@@ -238,7 +247,9 @@ $conn->close();
                         </div>
 
                         <div style="display: flex; gap: 15px; margin-top: 20px;">
-                            <button type="submit" name="save_data" class="btn btn-success">💾 Save</button>
+                            <input type="hidden" name="save_data" value="1">
+                            <button type="submit" name="action" value="save" class="btn" style="background:#6c757d;color:white;">💾 Save</button>
+                            <button type="submit" name="action" value="submit" class="btn btn-success">✅ Submit →</button>
                             <?php if ($selectedPO['truck_load_date']): ?>
                             <a href="16-store-receiving.php?po_id=<?php echo $selectedPoId; ?>&shipment_id=<?php echo $selectedShipmentId; ?>" class="btn btn-primary">Next: Store Receiving →</a>
                             <?php endif; ?>
