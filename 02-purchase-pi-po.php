@@ -505,7 +505,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_po'])) {
                                     $item_code = $conn->real_escape_string($item['item_code']);
                                     $item_name = $conn->real_escape_string($item['item_name']);
                                     $uom = $conn->real_escape_string($item['pr_uom']);
-                                    $bond_unit_name_raw = $different_unit_mode ? trim((string)($item_data['bond_unit_name'] ?? '')) : '';
+                                    $bond_unit_name_raw = trim((string)($item_data['bond_unit_name'] ?? ''));
+                                    if ($bond_unit_name_raw === '') {
+                                        $bond_unit_name_raw = trim((string)($item_data['default_bond_unit_name'] ?? ''));
+                                    }
+                                    if ($bond_unit_name_raw === '') {
+                                        $bond_unit_name_raw = trim((string)($reqDetailsMap[$req_id]['effective_unit'] ?? ($reqDetailsMap[$req_id]['division_name'] ?? 'NTTML')));
+                                    }
                                     $bond_unit_name = $conn->real_escape_string($bond_unit_name_raw);
                                     $required_qty = floatval($item['required_qty']);
 
@@ -631,7 +637,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_po'])) {
                                     $item_code = $conn->real_escape_string($item['item_code']);
                                     $item_name = $conn->real_escape_string($item['item_name']);
                                     $uom = $conn->real_escape_string($item['pr_uom']);
-                                    $bond_unit_name_raw = $different_unit_mode ? trim((string)($item_data['bond_unit_name'] ?? '')) : '';
+                                    $bond_unit_name_raw = trim((string)($item_data['bond_unit_name'] ?? ''));
+                                    if ($bond_unit_name_raw === '') {
+                                        $bond_unit_name_raw = trim((string)($item_data['default_bond_unit_name'] ?? ''));
+                                    }
+                                    if ($bond_unit_name_raw === '') {
+                                        $bond_unit_name_raw = trim((string)($reqDetailsMap[$req_id]['effective_unit'] ?? ($reqDetailsMap[$req_id]['division_name'] ?? 'NTTML')));
+                                    }
                                     $bond_unit_name = $conn->real_escape_string($bond_unit_name_raw);
                                     $required_qty = floatval($item['required_qty']);
 
@@ -1577,6 +1589,8 @@ $conn->close();
                                 </div>
                             </td>
                             <td class="different-unit-col" style="<?php echo !$hasDifferentUnitSelection ? 'display:none;' : ''; ?>">
+                                <input type="hidden" name="items[<?php echo $itemKey; ?>][default_bond_unit_name]"
+                                       value="<?php echo htmlspecialchars($item['_effective_unit'] ?? ($item['division_name'] ?? 'NTTML')); ?>">
                                 <?php
                                 $hasCurrentOrgUnitOption = false;
                                 foreach ($divisionUnits as $du) {

@@ -71,6 +71,244 @@ function hsCodesMatch($itemCode, $bondCode) {
     return strlen($itemCode) >= 4 && strlen($bondCode) >= 4 && substr($itemCode, 0, 4) === substr($bondCode, 0, 4);
 }
 
+function normalizeBondUnitCode($value) {
+    $value = strtoupper(trim((string)$value));
+    if ($value === '') {
+        return '';
+    }
+
+    $compact = preg_replace('/[^A-Z0-9]+/', '', $value);
+    if ($compact === '') {
+        return '';
+    }
+
+    $aliases = [
+        'NOMANTERRYTOWELMILLSLIMITED' => 'NTTML',
+        'NOMANTERRYTOWELMILLSLTD' => 'NTTML',
+        'NOMANTERRYTOWELMILLSLIMITED' => 'NTTML',
+        'NOMANTERRYTOWELMILLSLTD' => 'NTTML',
+        'TALHAFABRICSLIMITED' => 'TFL',
+        'ZABERZUBAIRACCESSORIESLIMITED' => 'ZZAL',
+        'ZABERZUBAIRACCESSORIESLTD' => 'ZZAL',
+        'NOMANFABRICSLIMITED1' => 'NFL-1',
+        'NOMANFABRICSLIMITED2' => 'NFL-2',
+        'NICESPINNINGLIMITED' => 'NSL',
+        'NICESYNTHETICYARNMILLSLTD' => 'NSYML',
+        'MARIUMTEXTILEMILLSLTD' => 'MTML',
+        'ARTEXTFABRICSLIMITED' => 'AFL',
+        'ARTEXKNITLTD' => 'AKL',
+        'GULSHANCORPORATEOFFICE' => 'GCO',
+        'GULSHANHEADOFFICE' => 'GHO',
+        'SUFIAFABRICSLIMITED1' => 'SFL-1',
+        'SUFIAFABRICSLIMITED2' => 'SFL-2',
+        'SUFIAFABRICSLIMITED3' => 'SFL-3',
+        'ZABERZUBAIRACCESSORIESLIMITED' => 'ZZAL',
+    ];
+
+    if (isset($aliases[$compact])) {
+        return $aliases[$compact];
+    }
+
+    $measurementUnits = [
+        'KG', 'KGS', 'KILOGRAM', 'KILOGRAMS',
+        'G', 'GRAM', 'GRAMS',
+        'TON', 'TONS', 'MT', 'MTON', 'METRICTON',
+        'L', 'LT', 'LTR', 'LITRE', 'LITER', 'LITERS',
+        'PCS', 'PC', 'PIECE', 'PIECES', 'DOZEN',
+        'M', 'METER', 'METRE', 'METERS', 'METRES',
+        'SQM', 'M2', 'CM', 'MM',
+    ];
+    if (in_array($compact, $measurementUnits, true)) {
+        return '';
+    }
+
+    return $compact;
+}
+
+function normalizeLookupKey($value) {
+    $value = strtoupper(trim((string)$value));
+    if ($value === '') {
+        return '';
+    }
+
+    return preg_replace('/[^A-Z0-9]+/', '', $value);
+}
+
+function buildBondPoRequisitionContext($conn, $poId, $hasPoItemsReqId = false) {
+    $context = [
+        'reqs' => [],
+        'item_code_index' => [],
+        'item_name_index' => [],
+    ];
+
+    $poId = intval($poId);
+    if ($poId <= 0) {
+        return $context;
+    }
+
+    $reqIds = [];
+
+    $poReqRes = $conn->query("SELECT requisition_id FROM purchase_orders WHERE id = $poId LIMIT 1");
+    if ($poReqRes && $poReq = $poReqRes->fetch_assoc()) {
+        $primaryReqId = intval($poReq['requisition_id'] ?? 0);
+        if ($primaryReqId > 0) {
+            $reqIds[$primaryReqId] = true;
+        }
+    }
+
+    $linkedReqRes = $conn->query("
+        SELECT DISTINCT rd.requisition_id
+        FROM po_items pi
+        INNER JOIN requisition_details rd ON rd.id = pi.requisition_detail_id
+        WHERE pi.po_id = $poId
+          AND rd.requisition_id IS NOT NULL
+    ");
+    if ($linkedReqRes) {
+        while ($row = $linkedReqRes->fetch_assoc()) {
+            $rid = intval($row['requisition_id'] ?? 0);
+            if ($rid > 0) {
+                $reqIds[$rid] = true;
+            }
+        }
+    }
+
+    if (empty($reqIds)) {
+        return $context;
+    }
+
+    $reqIdList = implode(',', array_map('intval', array_keys($reqIds)));
+    $detailRes = $conn->query("
+        SELECT r.id AS req_id, r.req_no, r.department, r.division_name,
+               rd.id AS detail_id, rd.item_code, rd.item_name
+        FROM requisitions r
+        LEFT JOIN requisition_details rd ON rd.requisition_id = r.id
+        WHERE r.id IN ($reqIdList)
+        ORDER BY r.id ASC, rd.id ASC
+    ");
+
+    if (!$detailRes) {
+        return $context;
+    }
+
+    while ($row = $detailRes->fetch_assoc()) {
+        $reqId = intval($row['req_id'] ?? 0);
+        if ($reqId <= 0) {
+            continue;
+        }
+
+        if (!isset($context['reqs'][$reqId])) {
+            $context['reqs'][$reqId] = [
+                'req_no' => trim((string)($row['req_no'] ?? '')),
+                'department' => trim((string)($row['department'] ?? '')),
+                'division_name' => trim((string)($row['division_name'] ?? '')),
+                'org_unit' => normalizeBondUnitCode($row['division_name'] ?? ''),
+            ];
+        }
+
+        $codeKey = normalizeLookupKey($row['item_code'] ?? '');
+        if ($codeKey !== '') {
+            $context['item_code_index'][$codeKey][$reqId] = true;
+        }
+
+        $nameKey = normalizeLookupKey($row['item_name'] ?? '');
+        if ($nameKey !== '') {
+            $context['item_name_index'][$nameKey][$reqId] = true;
+        }
+    }
+
+    return $context;
+}
+
+function resolveBondItemOrgContext($item, $poContext = []) {
+    $savedUnit = normalizeBondUnitCode($item['bond_unit_name'] ?? '');
+    if ($savedUnit !== '') {
+        return [
+            'unit' => $savedUnit,
+            'status' => 'resolved',
+            'message' => '',
+        ];
+    }
+
+    $directReqUnit = normalizeBondUnitCode($item['item_req_division_name'] ?? '');
+    if ($directReqUnit !== '') {
+        return [
+            'unit' => $directReqUnit,
+            'status' => 'resolved',
+            'message' => '',
+        ];
+    }
+
+    $itemReqId = intval($item['item_requisition_id'] ?? 0);
+    if ($itemReqId > 0 && isset($poContext['reqs'][$itemReqId])) {
+        $unit = normalizeBondUnitCode($poContext['reqs'][$itemReqId]['division_name'] ?? '');
+        if ($unit !== '') {
+            return [
+                'unit' => $unit,
+                'status' => 'resolved',
+                'message' => '',
+            ];
+        }
+    }
+
+    $candidateReqIds = [];
+    $itemCodeKey = normalizeLookupKey($item['item_code'] ?? '');
+    $itemNameKey = normalizeLookupKey($item['item_name'] ?? '');
+
+    if ($itemCodeKey !== '' && !empty($poContext['item_code_index'][$itemCodeKey])) {
+        $candidateReqIds = array_keys($poContext['item_code_index'][$itemCodeKey]);
+    } elseif ($itemNameKey !== '' && !empty($poContext['item_name_index'][$itemNameKey])) {
+        $candidateReqIds = array_keys($poContext['item_name_index'][$itemNameKey]);
+    }
+
+    $candidateReqIds = array_values(array_unique(array_map('intval', $candidateReqIds)));
+    if (empty($candidateReqIds)) {
+        return [
+            'unit' => '',
+            'status' => 'missing',
+            'message' => 'Unable to determine org unit from requisition. Please ask Purchase to update the org for this item.',
+        ];
+    }
+
+    $unitMap = [];
+    $reqLabels = [];
+    foreach ($candidateReqIds as $reqId) {
+        $info = $poContext['reqs'][$reqId] ?? null;
+        if (!$info) {
+            continue;
+        }
+
+        $unit = normalizeBondUnitCode($info['division_name'] ?? '');
+        $reqNo = trim((string)($info['req_no'] ?? ''));
+        $reqLabels[] = $reqNo !== '' ? $reqNo : ('Req ' . $reqId);
+
+        if ($unit !== '') {
+            $unitMap[$unit] = $unit;
+        }
+    }
+
+    if (count($unitMap) === 1) {
+        return [
+            'unit' => array_values($unitMap)[0],
+            'status' => 'resolved',
+            'message' => '',
+        ];
+    }
+
+    if (count($unitMap) > 1) {
+        return [
+            'unit' => '',
+            'status' => 'ambiguous',
+            'message' => 'Item exists in multiple requisitions (' . implode(', ', array_unique($reqLabels)) . ') with different org units (' . implode(', ', array_values($unitMap)) . '). Please ask Purchase to update the org for this item.',
+        ];
+    }
+
+    return [
+        'unit' => '',
+        'status' => 'missing',
+        'message' => 'Unable to determine org unit from requisition. Please ask Purchase to update the org for this item.',
+    ];
+}
+
 function getRawMaterialById($rawMats, $rmId) {
     $targetId = intval($rmId);
     if ($targetId <= 0) return null;
@@ -83,21 +321,36 @@ function getRawMaterialById($rawMats, $rmId) {
 }
 
 function getBondOrgUnit($item) {
-    $bondUnit = trim((string)($item['bond_unit_name'] ?? ''));
+    $orgStatus = trim((string)($item['bond_org_status'] ?? ''));
+    if (in_array($orgStatus, ['ambiguous', 'missing'], true)) {
+        return '';
+    }
+
+    $resolvedUnit = normalizeBondUnitCode($item['resolved_bond_unit_name'] ?? '');
+    if ($resolvedUnit !== '') {
+        return $resolvedUnit;
+    }
+
+    $bondUnit = normalizeBondUnitCode($item['bond_unit_name'] ?? '');
     if ($bondUnit !== '') {
         return $bondUnit;
     }
 
-    $fallback = trim((string)($item['req_unit_name'] ?? ''));
+    $poDepartment = normalizeBondUnitCode($item['po_department'] ?? '');
+    if ($poDepartment !== '') {
+        return $poDepartment;
+    }
+
+    $fallback = normalizeBondUnitCode($item['req_unit_name'] ?? '');
     if ($fallback !== '') {
         return $fallback;
     }
 
-    return trim((string)($item['uom'] ?? ''));
+    return normalizeBondUnitCode($item['uom'] ?? '');
 }
 
 function hasExplicitBondOrgUnit($item) {
-    return trim((string)($item['bond_unit_name'] ?? '')) !== '';
+    return normalizeBondUnitCode($item['resolved_bond_unit_name'] ?? ($item['bond_unit_name'] ?? '')) !== '';
 }
 
 function normalizeBondReferenceDate($value) {
@@ -108,6 +361,24 @@ function normalizeBondReferenceDate($value) {
 
     $ts = strtotime($value);
     return $ts ? date('Y-m-d', $ts) : date('Y-m-d');
+}
+
+function getPoBondReferenceDate($poOrDate) {
+    if (is_array($poOrDate)) {
+        $poDate = trim((string)($poOrDate['po_date'] ?? ''));
+        if ($poDate !== '') {
+            return normalizeBondReferenceDate($poDate);
+        }
+
+        $bondApprovalDate = trim((string)($poOrDate['bond_approval_date'] ?? ''));
+        if ($bondApprovalDate !== '') {
+            return normalizeBondReferenceDate($bondApprovalDate);
+        }
+
+        return normalizeBondReferenceDate(date('Y-m-d'));
+    }
+
+    return normalizeBondReferenceDate($poOrDate);
 }
 
 function isRawMaterialActiveForDate($rm, $referenceDate) {
@@ -142,6 +413,14 @@ function getRawMaterialDateStatus($rm, $referenceDate) {
 
 function explainBondMatchFailure($item, $rawMats, $rmHsCodeMap = [], $referenceDate = null) {
     $referenceDate = normalizeBondReferenceDate($referenceDate ?? date('Y-m-d'));
+    $orgStatus = trim((string)($item['bond_org_status'] ?? ''));
+    if ($orgStatus === 'ambiguous') {
+        return trim((string)($item['bond_org_message'] ?? '')) ?: 'Bond org unit is ambiguous.';
+    }
+    if ($orgStatus === 'missing') {
+        return trim((string)($item['bond_org_message'] ?? '')) ?: 'Bond org unit is missing.';
+    }
+
     $itemHsCode = trim($item['hs_code'] ?? '');
     $itemUnit = strtolower(getBondOrgUnit($item));
     $itemHsCodes = splitHsCodes($itemHsCode);
@@ -169,8 +448,21 @@ function explainBondMatchFailure($item, $rawMats, $rmHsCodeMap = [], $referenceD
         return 'No Bond Master HS code match.';
     }
 
+    $unitScopedMatches = $dateMatched;
+    if ($itemUnit !== '') {
+        $matchedByUnit = [];
+        foreach ($dateMatched as $rm) {
+            if (normalizeBondUnitCode($rm['unit_name'] ?? '') === strtoupper($itemUnit)) {
+                $matchedByUnit[] = $rm;
+            }
+        }
+        if (!empty($matchedByUnit)) {
+            $unitScopedMatches = $matchedByUnit;
+        }
+    }
+
     $activeCandidates = [];
-    foreach ($dateMatched as $rm) {
+    foreach ($unitScopedMatches as $rm) {
         if (isRawMaterialActiveForDate($rm, $referenceDate)) {
             $activeCandidates[] = $rm;
         }
@@ -178,7 +470,7 @@ function explainBondMatchFailure($item, $rawMats, $rmHsCodeMap = [], $referenceD
 
     if (empty($activeCandidates)) {
         $allExpired = true;
-        foreach ($dateMatched as $rm) {
+        foreach ($unitScopedMatches as $rm) {
             if (getRawMaterialDateStatus($rm, $referenceDate) !== 'expired') {
                 $allExpired = false;
                 break;
@@ -192,7 +484,7 @@ function explainBondMatchFailure($item, $rawMats, $rmHsCodeMap = [], $referenceD
 
     if ($itemUnit !== '') {
         foreach ($activeCandidates as $rm) {
-            if (strtolower(trim($rm['unit_name'] ?? '')) === $itemUnit) {
+            if (normalizeBondUnitCode($rm['unit_name'] ?? '') === strtoupper($itemUnit)) {
                 return 'No issue';
             }
         }
@@ -231,6 +523,12 @@ function summarizeBondApprovalIssues($issueGroups) {
     if (!empty($issueGroups['no_hs'])) {
         $messages[] = 'No Bond Master HS code match found for: ' . implode('; ', $issueGroups['no_hs']) . '. Please check the HS code in Bond Master.';
     }
+    if (!empty($issueGroups['org_ambiguous'])) {
+        $messages[] = 'Bond org unit is ambiguous for: ' . implode('; ', $issueGroups['org_ambiguous']) . '. Please ask Purchase to confirm the correct unit and update the org for these items.';
+    }
+    if (!empty($issueGroups['org_missing'])) {
+        $messages[] = 'Bond org unit is missing for: ' . implode('; ', $issueGroups['org_missing']) . '. Please ask Purchase to update the org for these items.';
+    }
     if (!empty($issueGroups['unit_mismatch'])) {
         $messages[] = 'Bond Master org unit mismatch found for: ' . implode('; ', $issueGroups['unit_mismatch']) . '. Please check the org unit mapping in Bond Master.';
     }
@@ -246,6 +544,11 @@ function summarizeBondApprovalIssues($issueGroups) {
 
 function findMatchingRM($item, $rawMats, $rmHsCodeMap = [], $referenceDate = null) {
     $itemHsCode = trim($item['hs_code'] ?? '');
+    $orgStatus = trim((string)($item['bond_org_status'] ?? ''));
+    if (in_array($orgStatus, ['ambiguous', 'missing'], true)) {
+        return null;
+    }
+
     $itemUnit = strtolower(getBondOrgUnit($item));
     $itemHsCodes = splitHsCodes($itemHsCode);
     $referenceDate = normalizeBondReferenceDate($referenceDate ?? date('Y-m-d'));
@@ -254,9 +557,6 @@ function findMatchingRM($item, $rawMats, $rmHsCodeMap = [], $referenceDate = nul
     if (!empty($itemHsCodes)) {
         $hsMatches = [];
         foreach ($rawMats as $rm) {
-            if (!isRawMaterialActiveForDate($rm, $referenceDate)) {
-                continue;
-            }
             $hsCodes = $rmHsCodeMap[$rm['id']] ?? [];
             foreach ($hsCodes as $hsCode) {
                 foreach (splitHsCodes($hsCode) as $bondHsNorm) {
@@ -271,16 +571,23 @@ function findMatchingRM($item, $rawMats, $rmHsCodeMap = [], $referenceDate = nul
         }
 
         if (!empty($hsMatches)) {
+            $activeMatches = [];
+            foreach ($hsMatches as $rm) {
+                if (isRawMaterialActiveForDate($rm, $referenceDate)) {
+                    $activeMatches[] = $rm;
+                }
+            }
+
             if ($itemUnit !== '') {
-                foreach ($hsMatches as $rm) {
-                    if (strtolower(trim($rm['unit_name'] ?? '')) === $itemUnit) {
+                foreach ($activeMatches as $rm) {
+                    if (normalizeBondUnitCode($rm['unit_name'] ?? '') === strtoupper($itemUnit)) {
                         return $rm;
                     }
                 }
                 return null;
             }
 
-            return $hsMatches[0];
+            return $activeMatches[0] ?? null;
         }
     }
 
@@ -363,15 +670,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
     }
 
     if ($po_id > 0) {
+        $poReferenceDate = normalizeBondReferenceDate(date('Y-m-d'));
+        $poDateRes = $conn->query("SELECT po_date, bond_approval_date FROM purchase_orders WHERE id = $po_id LIMIT 1");
+        if ($poDateRes && $poDateRow = $poDateRes->fetch_assoc()) {
+            $poReferenceDate = getPoBondReferenceDate($poDateRow);
+        }
+
         $reqJoinExpr = $hasPoItemsReqId ? "COALESCE(rd.requisition_id, pi.requisition_id)" : "rd.requisition_id";
         $approvalIssues = [
             'expired' => [],
             'not_active' => [],
             'no_hs' => [],
+            'org_ambiguous' => [],
+            'org_missing' => [],
             'unit_mismatch' => [],
             'no_match' => [],
             'insufficient' => [],
         ];
+        $bondPoContext = buildBondPoRequisitionContext($conn, $po_id, $hasPoItemsReqId);
         if ($bond_status == 'approved' && $prevBondStatus != 'approved' && $hasRawMaterials) {
             $rmAllForValidation = [];
             $rmValidationResult = $conn->query("SELECT id, description, remaining_balance, unit_name, prappota_start_date, prappota_expiry_date FROM raw_materials");
@@ -382,7 +698,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
             }
 
             $itemColsForValidation = "pi.id, pi.item_code, pi.item_name, pi.uom, pi.ordered_qty,
-                COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name";
+                rd.requisition_id AS item_requisition_id,
+                r.req_no AS item_req_no,
+                r.department AS item_req_department,
+                r.division_name AS item_req_division_name,
+                COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name,
+                COALESCE(NULLIF(TRIM(r.department), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS po_department";
             if ($hasPoItemsMatchedRmId) $itemColsForValidation .= ", matched_rm_id";
             if ($hasPoItemsHsCode) $itemColsForValidation .= ", hs_code";
             $validationItemsResult = $conn->query("
@@ -397,10 +718,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
                     if (empty($item['hs_code']) && !empty($item['item_code']) && isset($_masterItemsMap[$item['item_code']])) {
                         $item['hs_code'] = $_masterItemsMap[$item['item_code']];
                     }
+                    $orgResolution = resolveBondItemOrgContext($item, $bondPoContext);
+                    $item['resolved_bond_unit_name'] = $orgResolution['unit'] ?? '';
+                    $item['bond_org_status'] = $orgResolution['status'] ?? '';
+                    $item['bond_org_message'] = $orgResolution['message'] ?? '';
 
-                    $matched = resolveMatchedRM($item, $rmAllForValidation, $_rmHsCodeMap, $bond_approval_date);
+                    $matched = resolveMatchedRM($item, $rmAllForValidation, $_rmHsCodeMap, $poReferenceDate);
                     if (!$matched) {
-                        $failureReason = explainBondMatchFailure($item, $rmAllForValidation, $_rmHsCodeMap, $bond_approval_date);
+                        $failureReason = explainBondMatchFailure($item, $rmAllForValidation, $_rmHsCodeMap, $poReferenceDate);
                         $label = formatBondApprovalItemLabel($item);
                         if ($failureReason === 'Bond date expired.') {
                             $approvalIssues['expired'][] = $label;
@@ -408,6 +733,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
                             $approvalIssues['not_active'][] = $label;
                         } elseif ($failureReason === 'No Bond Master HS code match.') {
                             $approvalIssues['no_hs'][] = $label;
+                        } elseif (($item['bond_org_status'] ?? '') === 'ambiguous') {
+                            $approvalIssues['org_ambiguous'][] = $label;
+                        } elseif (($item['bond_org_status'] ?? '') === 'missing') {
+                            $approvalIssues['org_missing'][] = $label;
                         } elseif ($failureReason === 'No Match') {
                             $approvalIssues['unit_mismatch'][] = $label;
                         } else {
@@ -467,8 +796,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
                     $poNoForLog = $poInfo['po_no'] ?? '';
                 }
 
-                $itemCols = "pi.id, pi.item_code, pi.item_name, pi.uom, pi.ordered_qty,
-                    COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name";
+            $itemCols = "pi.id, pi.item_code, pi.item_name, pi.uom, pi.ordered_qty,
+                    rd.requisition_id AS item_requisition_id,
+                    r.req_no AS item_req_no,
+                    r.department AS item_req_department,
+                    r.division_name AS item_req_division_name,
+                    COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name,
+                    COALESCE(NULLIF(TRIM(r.department), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS po_department";
                 if ($hasPoItemsMatchedRmId) $itemCols .= ", matched_rm_id";
                 if ($hasPoItemsHsCode) $itemCols .= ", hs_code";
                 $itemsResult = $conn->query("
@@ -484,7 +818,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['approve_bond'])) {
                     if (empty($item['hs_code']) && !empty($item['item_code']) && isset($_masterItemsMap[$item['item_code']])) {
                         $item['hs_code'] = $_masterItemsMap[$item['item_code']];
                     }
-                    $matched = resolveMatchedRM($item, $rmAll, $_rmHsCodeMap, $bond_approval_date);
+                    $orgResolution = resolveBondItemOrgContext($item, $bondPoContext);
+                    $item['resolved_bond_unit_name'] = $orgResolution['unit'] ?? '';
+                    $item['bond_org_status'] = $orgResolution['status'] ?? '';
+                    $item['bond_org_message'] = $orgResolution['message'] ?? '';
+                    $matched = resolveMatchedRM($item, $rmAll, $_rmHsCodeMap, $poReferenceDate);
                     if ($matched && $qty > 0) {
                         $balanceBefore = floatval($matched['remaining_balance']);
                         $newBalance = max(0, $balanceBefore - $qty);
@@ -561,10 +899,16 @@ if ($selectedPoId > 0) {
     if ($poResult && $poResult->num_rows > 0) {
         $selectedPO = $poResult->fetch_assoc();
     }
+    $bondPoContext = buildBondPoRequisitionContext($conn, $selectedPoId, $hasPoItemsReqId);
     
     $itemsResult = $conn->query("
         SELECT pi.*,
-               COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name
+               rd.requisition_id AS item_requisition_id,
+               r.req_no AS item_req_no,
+               r.department AS item_req_department,
+               r.division_name AS item_req_division_name,
+               COALESCE(NULLIF(TRIM(pi.bond_unit_name), ''), NULLIF(TRIM(rd.supplier_site), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS req_unit_name,
+               COALESCE(NULLIF(TRIM(r.department), ''), NULLIF(TRIM(r.division_name), ''), 'NTTML') AS po_department
         FROM po_items pi
         LEFT JOIN requisition_details rd ON rd.id = pi.requisition_detail_id
         LEFT JOIN requisitions r ON r.id = $reqJoinExpr
@@ -572,12 +916,16 @@ if ($selectedPoId > 0) {
     ");
     if ($itemsResult) {
         while ($item = $itemsResult->fetch_assoc()) {
+            $orgResolution = resolveBondItemOrgContext($item, $bondPoContext);
+            $item['resolved_bond_unit_name'] = $orgResolution['unit'] ?? '';
+            $item['bond_org_status'] = $orgResolution['status'] ?? '';
+            $item['bond_org_message'] = $orgResolution['message'] ?? '';
             $poItems[] = $item;
         }
     }
 }
 
-$bondReferenceDate = normalizeBondReferenceDate($selectedPO['bond_approval_date'] ?? date('Y-m-d'));
+$bondReferenceDate = getPoBondReferenceDate($selectedPO ?? []);
 
 // Get all pending POs for bond review
 $pendingPOs = [];
@@ -897,9 +1245,14 @@ $conn->close();
                                     if (empty($displayItem['hs_code']) && !empty($item['item_code']) && isset($_masterItemsMap[$item['item_code']])) {
                                         $displayItem['hs_code'] = $_masterItemsMap[$item['item_code']];
                                     }
+                                    $orgResolution = resolveBondItemOrgContext($displayItem, $bondPoContext);
+                                    $displayItem['resolved_bond_unit_name'] = $orgResolution['unit'] ?? '';
+                                    $displayItem['bond_org_status'] = $orgResolution['status'] ?? '';
+                                    $displayItem['bond_org_message'] = $orgResolution['message'] ?? '';
 
                                     $matchedRM = findMatchingRM($displayItem, $rawMats, $_rmHsCodeMap, $bondReferenceDate);
                                     $matchFailureReason = $matchedRM ? '' : explainBondMatchFailure($displayItem, $rawMats, $_rmHsCodeMap, $bondReferenceDate);
+                                    $isExpiredFailure = !$matchedRM && stripos($matchFailureReason, 'expired') !== false;
 
                                     $bondBalance = $matchedRM ? floatval($matchedRM['remaining_balance']) : null;
                                     $afterOrder = $bondBalance !== null ? $bondBalance - $orderedQty : null;
@@ -913,6 +1266,8 @@ $conn->close();
                                         <span class="bond-name"><?php echo htmlspecialchars($item['item_name']); ?></span>
                                         <?php if ($matchedRM): ?>
                                         <span class="bond-match">Matched: <?php echo htmlspecialchars($matchedRM['description']); ?></span>
+                                        <?php elseif (($displayItem['bond_org_status'] ?? '') === 'ambiguous' || ($displayItem['bond_org_status'] ?? '') === 'missing'): ?>
+                                        <span class="bond-help"><?php echo htmlspecialchars($matchFailureReason); ?></span>
                                         <?php endif; ?>
                                     </td>
                                     <td><code><?php echo htmlspecialchars($displayItem['hs_code'] ?? '-'); ?></code></td>
@@ -935,7 +1290,17 @@ $conn->close();
                                     </td>
                                     <td class="bond-balance-cell" style="text-align: center;">
                                         <?php if ($bondBalance === null): ?>
-                                            <span class="bond-status missing"><?php echo htmlspecialchars($matchFailureReason === 'Bond date expired.' ? 'Expired' : 'No Match'); ?></span>
+                                            <span class="bond-status missing">
+                                                <?php
+                                                    if (($displayItem['bond_org_status'] ?? '') === 'ambiguous' || ($displayItem['bond_org_status'] ?? '') === 'missing') {
+                                                        echo 'Update Org';
+                                                    } elseif ($isExpiredFailure) {
+                                                        echo 'Expired';
+                                                    } else {
+                                                        echo 'No Match';
+                                                    }
+                                                ?>
+                                            </span>
                                         <?php elseif ($isInsufficient): ?>
                                             <span class="bond-status insufficient">Insufficient</span>
                                         <?php else: ?>

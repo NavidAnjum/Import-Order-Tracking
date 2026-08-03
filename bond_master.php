@@ -12,7 +12,12 @@ $messageType = '';
 
 function getBondMasterFilterUrl(array $overrides = []): string {
     $params = array_merge($_GET, $overrides);
-    unset($params['edit'], $params['delete']);
+    if (!array_key_exists('edit', $overrides)) {
+        unset($params['edit']);
+    }
+    if (!array_key_exists('delete', $overrides)) {
+        unset($params['delete']);
+    }
     foreach ($params as $key => $value) {
         if ($value === null || $value === '') {
             unset($params[$key]);
@@ -20,6 +25,13 @@ function getBondMasterFilterUrl(array $overrides = []): string {
     }
     $query = http_build_query($params);
     return 'bond_master.php' . ($query !== '' ? '?' . $query : '');
+}
+
+function redirectBondMasterWithMessage(string $message, string $type, array $overrides = []): void {
+    $_SESSION['message'] = $message;
+    $_SESSION['messageType'] = $type;
+    header('Location: ' . getBondMasterFilterUrl($overrides));
+    exit();
 }
 
 function ensureBondMasterColumns(mysqli $conn): void {
@@ -169,8 +181,7 @@ if (isset($_POST['add_item'])) {
             }
         }
         
-        $message = "âœ… Item added successfully!";
-        $messageType = "success";
+        redirectBondMasterWithMessage('Item added successfully!', 'success');
     } else {
         $message = "âŒ Error adding item: " . $conn->error;
         $messageType = "error";
@@ -245,8 +256,7 @@ if (isset($_POST['update_item'])) {
             }
         }
         
-        $message = "âœ… Item updated successfully!";
-        $messageType = "success";
+        redirectBondMasterWithMessage('Item updated successfully!', 'success');
     } else {
         $message = "âŒ Error updating item.";
         $messageType = "error";
@@ -547,7 +557,7 @@ if (!$result) {
                     </div>
 
                     <!-- Add/Edit Form -->
-                    <form class="form-section" method="POST">
+                    <form class="form-section" method="POST" id="edit-form">
                         <h3><?php echo $editData ? 'Edit Bond Group / Item' : 'Add New Bond Group / Item'; ?></h3>
                         <?php if ($editData): ?>
                             <input type="hidden" name="id" value="<?php echo $editData['id']; ?>">
@@ -631,7 +641,7 @@ if (!$result) {
                                 <?php echo $editData ? 'Update Group / Item' : 'Add Group / Item'; ?>
                             </button>
                             <?php if ($editData): ?>
-                                <a href="bond_master.php" class="btn" style="background: #6c757d; text-decoration: none; display: inline-block;">Cancel</a>
+                                <a href="<?php echo htmlspecialchars(getBondMasterFilterUrl()); ?>" class="btn" style="background: #6c757d; text-decoration: none; display: inline-block;">Cancel</a>
                             <?php endif; ?>
                         </div>
                     </form>
@@ -701,7 +711,7 @@ if (!$result) {
                                             <td><?php echo htmlspecialchars($row['unit_name']); ?></td>
                                             <td><?php echo !empty($row['updated_at']) ? date('d-m-Y H:i', strtotime($row['updated_at'])) : '-'; ?></td>
                                             <td class="action-buttons">
-                                                <a href="<?php echo htmlspecialchars(getBondMasterFilterUrl(['edit' => $row['id']])); ?>" class="btn-edit">Edit</a>
+                                                <a href="<?php echo htmlspecialchars(getBondMasterFilterUrl(['edit' => $row['id']]) . '#edit-form'); ?>" class="btn-edit">Edit</a>
                                                 <a href="<?php echo htmlspecialchars(getBondMasterFilterUrl(['delete' => $row['id']])); ?>" class="btn-delete" onclick="return confirm('Are you sure you want to delete this item?');">Delete</a>
                                             </td>
                                         </tr>
@@ -739,6 +749,18 @@ if (!$result) {
         function removeHsCode(button) {
             button.parentElement.remove();
         }
+
+        document.addEventListener('DOMContentLoaded', function() {
+            const editForm = document.getElementById('edit-form');
+            const isEditing = <?php echo $editData ? 'true' : 'false'; ?>;
+            if (isEditing && editForm) {
+                editForm.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                const firstEditable = editForm.querySelector('#start_date') || editForm.querySelector('input, select, textarea');
+                if (firstEditable) {
+                    firstEditable.focus();
+                }
+            }
+        });
     </script>
 </body>
 </html>
